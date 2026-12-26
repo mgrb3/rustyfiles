@@ -629,6 +629,12 @@ pub fn acquire(message: &str) -> Role {
     acquire_in(&instance_name(), message, &LIMITS)
 }
 
+/// Fast non-retrying variant of [`send_followup`] for optional notifications: returns `false` immediately if no instance pipe exists.
+pub fn try_send_followup(message: &str) -> bool {
+    let (_, pipe_name) = names_for(&instance_name());
+    matches!(request(&pipe_name, message, &LIMITS), Sent::Handed | Sent::Old)
+}
+
 /// A second message to the running instance after [`acquire`] returned [`Role::Forwarded`] (the file to select in the folder just
 /// handed over). It goes through the same conversation, so it counts as a request in flight in the first instance (a quit cannot
 /// pass it) and is waited for. False when the first instance did not take it (it is leaving, or gone): the folder it belonged to is

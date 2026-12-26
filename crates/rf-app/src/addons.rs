@@ -478,7 +478,8 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
     }
     let staging = dir.join(".extension.tmp");
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
+    let opts = rf_archive::Options { max_bytes: Some(1024 << 20), ..Default::default() };
+    let unpacked = rf_archive::extract_with(&zip, &staging, &opts, &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
@@ -600,7 +601,11 @@ pub(crate) fn read_source(from: &str) -> Result<Vec<u8>, String> {
 /// [`read_source`] with its own size limit. A list longer than the limit is an error that says so: it was cut at the limit before,
 /// and the store's theme list (1.17 MB) came out as "EOF while parsing a string".
 pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
-    if from.starts_with("http://") || from.starts_with("https://") {
+    #[cfg(not(test))]
+    let is_remote = from.starts_with("https://");
+    #[cfg(test)]
+    let is_remote = from.starts_with("http://") || from.starts_with("https://");
+    if is_remote {
         let resp = agent().get(from).call().map_err(|e| e.to_string())?;
         if resp.status().as_u16() != 200 {
             return Err(format!("HTTP {}", resp.status().as_u16()));
@@ -612,7 +617,14 @@ pub(crate) fn read_source_max(from: &str, max: u64) -> Result<Vec<u8>, String> {
         }
         Ok(v)
     } else {
-        std::fs::read(from).map_err(|e| format!("{from}: {e}"))
+        #[cfg(test)]
+        {
+            std::fs::read(from).map_err(|e| format!("{from}: {e}"))
+        }
+        #[cfg(not(test))]
+        {
+            Err("only HTTPS sources are allowed".into())
+        }
     }
 }
 
@@ -701,19 +713,26 @@ pub fn keep_stats(stats: &std::collections::HashMap<String, Stats>) {
 /// The file of [`kept_stats`] in the add-ons' folder.
 const STATS: &str = "stats.json";
 
+const MAX_ADDON_DOWNLOAD_BYTES: u64 = 512 << 20;
+
 /// Where a download is written: the file, the hash of what is in it and how much that is.
 struct Sink<'a> {
     out: std::fs::File,
     hash: Sha256,
     done: u64,
+    max_bytes: u64,
     progress: &'a dyn Fn(u64),
 }
 
 impl Sink<'_> {
     fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let next = self.done.saturating_add(bytes.len() as u64);
+        if next > self.max_bytes {
+            return Err("the download exceeded the maximum allowed size".into());
+        }
         std::io::Write::write_all(&mut self.out, bytes).map_err(|e| e.to_string())?;
         self.hash.update(bytes);
-        self.done += bytes.len() as u64;
+        self.done = next;
         (self.progress)(self.done);
         Ok(())
     }
@@ -784,20 +803,35 @@ pub(crate) fn download(url: &str, to: &Path, total: u64, progress: &dyn Fn(u64),
 
 /// [`download`] with the time one request may take (the tests use a short one).
 fn download_within(body_limit: std::time::Duration, url: &str, to: &Path, total: u64, progress: &dyn Fn(u64), cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+    if total > MAX_ADDON_DOWNLOAD_BYTES {
+        return Err("the download exceeds the maximum allowed size".into());
+    }
+    let max_bytes = if total > 0 { total } else { MAX_ADDON_DOWNLOAD_BYTES };
     let out = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    let mut sink = Sink { out, hash: Sha256::new(), done: 0, progress };
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        let mut reader = std::fs::File::open(url).map_err(|e| format!("{url}: {e}"))?;
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            if cancelled() {
-                return Err("cancelled".into());
+    let mut sink = Sink { out, hash: Sha256::new(), done: 0, max_bytes, progress };
+    #[cfg(not(test))]
+    let is_remote = url.starts_with("https://");
+    #[cfg(test)]
+    let is_remote = url.starts_with("http://") || url.starts_with("https://");
+    if !is_remote {
+        #[cfg(not(test))]
+        {
+            return Err("only HTTPS add-on downloads are allowed".into());
+        }
+        #[cfg(test)]
+        {
+            let mut reader = std::fs::File::open(url).map_err(|e| format!("{url}: {e}"))?;
+            let mut buf = vec![0u8; 256 * 1024];
+            loop {
+                if cancelled() {
+                    return Err("cancelled".into());
+                }
+                let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                sink.take(&buf[..n])?;
             }
-            let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
-            if n == 0 {
-                break;
-            }
-            sink.take(&buf[..n])?;
         }
     } else {
         let mut dry = 0u32;
@@ -867,7 +901,8 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     }
     let staging = dir.join(format!(".{}.tmp", info.version));
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
+    let opts = rf_archive::Options { max_bytes: Some(1024 << 20), ..Default::default() };
+    let unpacked = rf_archive::extract_with(&zip, &staging, &opts, &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);

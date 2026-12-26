@@ -3056,7 +3056,7 @@ impl FolderView {
                         icon::MD,
                         e.link,
                         overlay,
-                    ), self.part_frac(ei))).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
+                    ), self.part_frac(ei), p.accent)).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
                     .child(name_el)
                     .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
                     .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary)))
@@ -6868,7 +6868,7 @@ impl FolderView {
         };
         let overlay = self.overlay_of(ei, visual_px, cx);
         let e = &self.entries[ei as usize];
-        let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei));
+        let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei), p.accent);
         let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
         let renaming_here = rename_input.is_some();
         let label: AnyElement = match rename_input {
@@ -10674,7 +10674,7 @@ impl FolderView {
                             icon::MD,
                             e.link,
                             overlay,
-                        ), self.part_frac(ei))).map(|d| if names_only {
+                        ), self.part_frac(ei), p.accent)).map(|d| if names_only {
                             Self::name_target(d, vi, ei, true, hover_select, hand, cx)
                         } else { d.into_any_element() }))
                         .child(name_el)
@@ -14249,12 +14249,16 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &CopyToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Move, cx)))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {
-                if !this.bin_delete(w, cx) {
+                if let Some(dv) = this.downloads.clone().filter(|_| matches!(this.location(), Location::Downloads)) {
+                    dv.update(cx, |v, cx| v.trigger_delete_key(w, cx));
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(false, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &DeletePermanently, w, cx| {
-                if !this.bin_delete(w, cx) {
+                if let Some(dv) = this.downloads.clone().filter(|_| matches!(this.location(), Location::Downloads)) {
+                    dv.update(cx, |v, cx| v.trigger_delete_key(w, cx));
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(true, w, cx)
                 }
             }))
@@ -15532,7 +15536,7 @@ fn faded(icon: AnyElement, dim: bool, size: Pixels) -> AnyElement {
     div().flex().flex_shrink_0().size(size).items_center().justify_center().overflow_hidden().opacity(0.5).child(icon).into_any_element()
 }
 
-fn download_marked(icon: AnyElement, frac: Option<f32>) -> AnyElement {
+fn download_marked(icon: AnyElement, frac: Option<f32>, accent: Hsla) -> AnyElement {
     let Some(f) = frac else { return icon };
     div()
         .relative()
@@ -15547,7 +15551,7 @@ fn download_marked(icon: AnyElement, frac: Option<f32>) -> AnyElement {
                 .h(px(2.))
                 .rounded_full()
                 .bg(gpui::rgba(0x8080_8055))
-                .child(div().h_full().rounded_full().bg(crate::downloads_view::ember()).w(relative(f.clamp(0.02, 1.)))),
+                .child(div().h_full().rounded_full().bg(accent).w(relative(f.clamp(0.02, 1.)))),
         )
         .into_any_element()
 }

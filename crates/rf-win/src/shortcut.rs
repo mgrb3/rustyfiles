@@ -92,6 +92,42 @@ pub fn create_for_item(link_path: &Path, parsing_name: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// Creates (or overwrites) a Start menu `.lnk` carrying an explicit `AppUserModelID` and optional icon
+/// so Windows attributes toast notifications to that app name and icon instead of "Unknown app".
+pub fn create_with_aumid(link_path: &Path, target: &Path, args: &str, icon: Option<&Path>, aumid: &str) -> anyhow::Result<()> {
+    use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+    use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+    use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+    ensure_com();
+    if let Some(parent) = link_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let t = wide(target);
+        link.SetPath(PCWSTR(t.as_ptr()))?;
+        if !args.is_empty() {
+            let a = wide(Path::new(args));
+            link.SetArguments(PCWSTR(a.as_ptr()))?;
+        }
+        if let Some(d) = target.parent().filter(|d| !d.as_os_str().is_empty()) {
+            let dw = wide(d);
+            let _ = link.SetWorkingDirectory(PCWSTR(dw.as_ptr()));
+        }
+        if let Some(ico) = icon.filter(|p| !p.as_os_str().is_empty()) {
+            let iw = wide(ico);
+            let _ = link.SetIconLocation(PCWSTR(iw.as_ptr()), 0);
+        }
+        let store: IPropertyStore = link.cast()?;
+        store.SetValue(&PKEY_AppUserModel_ID, &PROPVARIANT::from(aumid))?;
+        store.Commit()?;
+        let file: IPersistFile = link.cast()?;
+        let l = wide(link_path);
+        file.Save(PCWSTR(l.as_ptr()), true)?;
+    }
+    Ok(())
+}
+
 /// What the Shortcut tab shows and edits.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Details {

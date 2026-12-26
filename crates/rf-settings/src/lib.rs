@@ -2391,6 +2391,61 @@ pub struct Settings {
     pub ferry_inbox: String,
     /// Where HyperDownload puts what the browsers hand it; empty: the Downloads folder (HyperDownload issues 1 and 3).
     pub hd_downloads: String,
+    /// Ask where to save before starting a download (from browser, link, or `.torrent`). Turn off with "Don't ask again".
+    pub hd_ask_folder: bool,
+    /// Global HyperDownload download speed limit in KB/s (`0` = unlimited).
+    pub hd_speed_limit_kbps: u64,
+    /// Turtle mode (alternative speed limits) enabled.
+    #[serde(default)]
+    pub hd_turtle_enabled: bool,
+    /// Turtle mode download limit in KB/s (`0` = unlimited).
+    #[serde(default = "default_hd_turtle_dl_kbps")]
+    pub hd_turtle_dl_kbps: u64,
+    /// Turtle mode upload limit in KB/s (`0` = unlimited).
+    #[serde(default = "default_hd_turtle_ul_kbps")]
+    pub hd_turtle_ul_kbps: u64,
+    /// Optional Turtle mode schedule enabled.
+    #[serde(default)]
+    pub hd_turtle_schedule_enabled: bool,
+    /// Turtle mode schedule start time (`HH:MM`, local clock).
+    #[serde(default = "default_hd_turtle_schedule_start")]
+    pub hd_turtle_schedule_start: String,
+    /// Turtle mode schedule end time (`HH:MM`, local clock).
+    #[serde(default = "default_hd_turtle_schedule_end")]
+    pub hd_turtle_schedule_end: String,
+    /// Turtle mode schedule active weekdays bitmask (bit 0 = Mon .. bit 6 = Sun).
+    #[serde(default = "default_hd_turtle_schedule_days")]
+    pub hd_turtle_schedule_days: u8,
+    /// Automatically extract supported archives when a download finishes.
+    #[serde(default)]
+    pub hd_auto_extract: bool,
+    /// Move the original archive to Recycle Bin after successful auto-extraction (direct downloads only).
+    #[serde(default)]
+    pub hd_auto_extract_recycle: bool,
+    /// Show a native Windows toast notification when a HyperDownload download starts or is left to the browser.
+    pub hd_notify_enabled: bool,
+    /// Play the system notification sound for HyperDownload toasts (off by default).
+    pub hd_notify_sound: bool,
+    /// Skip HyperDownload toast notifications while rustyfiles is in the foreground.
+    pub hd_notify_only_background: bool,
+    /// Show "Download from a link…" in the folder background right-click menu.
+    pub hd_context_menu: bool,
+    /// Bring rustyfiles to the front automatically when a download or torrent starts.
+    pub hd_bring_to_front: bool,
+    /// What to do when downloading a file whose name already exists in the target folder:
+    /// `"ask"`, `"rename"`, `"replace"`, or `"cancel"`.
+    #[serde(default = "default_hd_existing_file")]
+    pub hd_existing_file: String,
+    /// What to do when downloading a file that already exists in the Windows Recycle Bin:
+    /// `"ask"`, `"restore"`, `"redownload"`, or `"cancel"`.
+    #[serde(default = "default_hd_recycle_bin_action")]
+    pub hd_recycle_bin_action: String,
+    /// Auto-start HyperDownload on launch when unfinished torrents exist in persisted session state.
+    #[serde(default)]
+    pub hd_autostart_unfinished_torrents: bool,
+    /// Maximum simultaneous active HyperDownload downloads (`0` = unlimited).
+    #[serde(default)]
+    pub hd_max_concurrent: u32,
     /// Files from a trusted device are taken without asking, into the folder above (on).
     pub ferry_auto_accept_trusted: bool,
 }
@@ -2742,7 +2797,7 @@ impl Default for Settings {
             hd_pinned_top: false,
             hd_own_window: false,
             hd_torrent_notices: true,
-            hd_downloads_in_tab: false,
+            hd_downloads_in_tab: true,
             hyperdrive_enabled: false,
             hyperdrive_letters: Default::default(),
             sidebar_bin_in_list: false,
@@ -2932,9 +2987,57 @@ impl Default for Settings {
             ferry_name: String::new(),
             ferry_inbox: String::new(),
             hd_downloads: String::new(),
+            hd_ask_folder: true,
+            hd_speed_limit_kbps: 0,
+            hd_turtle_enabled: false,
+            hd_turtle_dl_kbps: default_hd_turtle_dl_kbps(),
+            hd_turtle_ul_kbps: default_hd_turtle_ul_kbps(),
+            hd_turtle_schedule_enabled: false,
+            hd_turtle_schedule_start: default_hd_turtle_schedule_start(),
+            hd_turtle_schedule_end: default_hd_turtle_schedule_end(),
+            hd_turtle_schedule_days: default_hd_turtle_schedule_days(),
+            hd_auto_extract: false,
+            hd_auto_extract_recycle: false,
+            hd_notify_enabled: true,
+            hd_notify_sound: false,
+            hd_notify_only_background: true,
+            hd_context_menu: true,
+            hd_bring_to_front: false,
+            hd_existing_file: default_hd_existing_file(),
+            hd_recycle_bin_action: default_hd_recycle_bin_action(),
+            hd_autostart_unfinished_torrents: false,
+            hd_max_concurrent: 0,
             ferry_auto_accept_trusted: true,
         }
     }
+}
+
+fn default_hd_existing_file() -> String {
+    "ask".to_string()
+}
+
+fn default_hd_recycle_bin_action() -> String {
+    "ask".to_string()
+}
+
+fn default_hd_turtle_dl_kbps() -> u64 {
+    512
+}
+
+fn default_hd_turtle_ul_kbps() -> u64 {
+    128
+}
+
+fn default_hd_turtle_schedule_start() -> String {
+    "09:00".to_string()
+}
+
+fn default_hd_turtle_schedule_end() -> String {
+    "23:00".to_string()
+}
+
+fn default_hd_turtle_schedule_days() -> u8 {
+    0x7F
 }
 
 impl Global for Settings {}

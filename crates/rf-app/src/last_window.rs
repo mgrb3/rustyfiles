@@ -61,8 +61,11 @@ pub(crate) fn next(main_window_open: bool, desktop_preview_open: bool, run_in_ba
 pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
     let main = crate::workspace::any_main_window(cx);
     let desktop = crate::shell::desktop::window_open(cx);
+    let hd_win = crate::downloads_view::window_open(cx)
+        || crate::torrent_choice::window_open(cx)
+        || crate::hyperdownload::standalone_window_open();
     let background = cx.global::<crate::settings::Settings>().run_in_background;
-    let what = next(main, desktop, background, crate::background::quitting(), switcher_preview || crate::background::one_shot());
+    let what = next(main || hd_win, desktop, background, crate::background::quitting(), switcher_preview || crate::background::one_shot());
     if what == Next::Nothing {
         return;
     }
@@ -86,7 +89,13 @@ pub(crate) fn settle(cx: &mut App, switcher_preview: bool) {
             // DirectLook's issue 440). With no window opened again for a while they go back; the 20 s is DirectLook's.
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(20)).await;
-                let still_idle = cx.update(|cx| !crate::workspace::any_main_window(cx) && !crate::shell::desktop::window_open(cx));
+                let still_idle = cx.update(|cx| {
+                    !crate::workspace::any_main_window(cx)
+                        && !crate::shell::desktop::window_open(cx)
+                        && !crate::downloads_view::window_open(cx)
+                        && !crate::torrent_choice::window_open(cx)
+                        && !crate::hyperdownload::standalone_window_open()
+                });
                 if still_idle {
                     log_gpu("gpu: 20 s in the tray, before the working set trim");
                     cx.background_executor().spawn(async { rf_win::memory::trim_working_set() }).await;

@@ -212,11 +212,56 @@ pub struct Restored {
 ///
 /// Issue 571: the undo of a delete ran the shell's verb, which never came back when the items were no longer in the bin (it waited on
 /// something nobody saw), and Cancel could not reach into it; the Status Center showed the restore running for ever.
+/// Returns `Some(drive_ascii_upper)` if `path` is a strict local drive-letter absolute path (`X:\...`)
+/// with no UNC/device prefix, no `..`, and no NUL/control characters.
+fn local_drive_of(path: &str) -> Option<u8> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || (bytes[2] != b'\\' && bytes[2] != b'/') {
+        return None;
+    }
+    if path.starts_with(r"\\") || path.starts_with("//") || path.chars().any(char::is_control) {
+        return None;
+    }
+    if std::path::Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return None;
+    }
+    Some(bytes[0].to_ascii_uppercase())
+}
+
+fn is_safe_same_drive_restore_target(orig: &std::path::Path, bin: &std::path::Path) -> bool {
+    let orig_s = orig.to_string_lossy();
+    let bin_s = bin.to_string_lossy();
+    let (Some(orig_drive), Some(bin_drive)) = (local_drive_of(&orig_s), local_drive_of(&bin_s)) else {
+        return false;
+    };
+    if orig_drive != bin_drive || !in_bin(bin) {
+        return false;
+    }
+    // Refuse restoring if any existing parent directory of `orig` is a symlink/junction.
+    let mut cur = orig.parent();
+    while let Some(dir) = cur {
+        if let Ok(meta) = std::fs::symlink_metadata(dir) {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return false;
+            }
+        }
+        cur = dir.parent();
+    }
+    true
+}
+
 pub fn restore_moved(pairs: &[(std::path::PathBuf, std::path::PathBuf)], cancel: &dyn Fn() -> bool) -> Restored {
     let mut out = Restored::default();
     for (orig, bin) in pairs {
         if cancel() {
             break;
+        }
+        if !is_safe_same_drive_restore_target(orig, bin) {
+            log::warn!("refused unsafe recycle bin restore: {} -> {}", bin.display(), orig.display());
+            out.taken.push((orig.clone(), bin.clone()));
+            continue;
         }
         if std::fs::symlink_metadata(bin).is_err() {
             out.gone += 1;
@@ -628,10 +673,20 @@ fn item_of_record(dir: &Path, record: &str, rec: &InfoRecord) -> std::io::Result
     };
     // The directory attribute distinguishes file and directory links without following either target.
     let is_dir = directory_attribute(meta.file_attributes());
+    // Reject forged `$I` records pointing to another drive, UNC/device paths, traversal (`..`), or `/` in filename.
+    let dir_s = dir.to_string_lossy();
+    let (Some(dir_drive), Some(orig_drive)) = (local_drive_of(&dir_s), local_drive_of(&rec.original)) else {
+        return Ok(None);
+    };
+    if dir_drive != orig_drive {
+        return Ok(None);
+    }
     let (original_location, name) = match rec.original.rsplit_once('\\') {
         // (the shell shows the root of a drive with its backslash: "D:\", not "D:")
-        Some((folder, name)) => (if folder.ends_with(':') { format!("{folder}\\") } else { folder.to_string() }, name.to_string()),
-        None => (String::new(), rec.original.clone()),
+        Some((folder, name)) if !name.is_empty() && !name.contains('/') && name != "." && name != ".." => {
+            (if folder.ends_with(':') { format!("{folder}\\") } else { folder.to_string() }, name.to_string())
+        }
+        _ => return Ok(None),
     };
     Ok(Some(RecycleItem {
         name,
@@ -939,7 +994,7 @@ mod tests {
     fn items_are_put_back_without_the_shell_and_missing_ones_are_counted() {
         let root = std::env::temp_dir().join(format!("rf-restore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let bin = root.join("bin");
+        let bin = root.join("$Recycle.Bin");
         std::fs::create_dir_all(&bin).unwrap();
         // one in the bin with its record, one gone, one whose old place is taken, one into a folder that is gone too
         std::fs::write(bin.join("$RA1.txt"), b"a").unwrap();
@@ -1268,17 +1323,21 @@ mod tests {
     fn the_items_of_a_bin_folder_are_listed_from_their_records() {
         let root = std::env::temp_dir().join(format!("rf-binrecords-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let bin = root.join("bin");
+        let bin = root.join("$Recycle.Bin");
+        let drive = root.to_string_lossy().chars().next().unwrap_or('C').to_ascii_uppercase();
         std::fs::create_dir_all(&bin).unwrap();
         let record = |rest: &str, size: u64, deleted: u64, original: &str| {
             std::fs::write(bin.join(format!("$I{rest}")), crate::fastrecycle::info_bytes(size, deleted, original)).unwrap();
         };
-        record("AAAAAA.txt", 1234, 133_000_000_000_000_000, r"D:\İş\rapor.txt");
+        let orig_file = format!(r"{drive}:\İş\rapor.txt");
+        let orig_dir = format!(r"{drive}:\klasör");
+        let orig_gone = format!(r"{drive}:\gone.txt");
+        record("AAAAAA.txt", 1234, 133_000_000_000_000_000, &orig_file);
         std::fs::write(bin.join("$RAAAAAA.txt"), b"x").unwrap();
-        record("BBBBBB", 0, 133_000_000_001_000_000, r"C:\klasör");
+        record("BBBBBB", 0, 133_000_000_001_000_000, &orig_dir);
         std::fs::create_dir_all(bin.join("$RBBBBBB")).unwrap();
         // a record whose item is gone is not listed (the shell does not show it either), and one that is no record at all
-        record("CCCCCC.txt", 5, 0, r"C:\gone.txt");
+        record("CCCCCC.txt", 5, 0, &orig_gone);
         std::fs::write(bin.join("$IDDDDDD.txt"), b"not a record").unwrap();
         std::fs::write(bin.join("$RDDDDDD.txt"), b"x").unwrap();
 
@@ -1290,14 +1349,14 @@ mod tests {
         assert_eq!(items.len(), 2);
 
         let file = items.iter().find(|i| i.name == "rapor.txt").expect("the file");
-        assert_eq!(file.original_location, r"D:\İş");
+        assert_eq!(file.original_location, format!(r"{drive}:\İş"));
         assert_eq!(file.size, 1234);
         assert_eq!(file.deleted_ms, rf_core::format::filetime_to_unix_ms(133_000_000_000_000_000));
         assert_eq!(file.parsing_path, bin.join("$RAAAAAA.txt").to_string_lossy());
         assert!(!file.is_dir);
 
         let folder = items.iter().find(|i| i.name == "klasör").expect("the folder");
-        assert_eq!(folder.original_location, r"C:\", "the root of a drive keeps its backslash");
+        assert_eq!(folder.original_location, format!(r"{drive}:\"), "the root of a drive keeps its backslash");
         assert!(folder.is_dir);
         assert_eq!(folder.parsing_path, bin.join("$RBBBBBB").to_string_lossy());
 
@@ -1325,7 +1384,7 @@ mod tests {
     fn the_keys_of_a_bin_folder_are_its_items() {
         let root = std::env::temp_dir().join(format!("rf-binkeys-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let bin = root.join("bin");
+        let bin = root.join("$Recycle.Bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join("$RAAAAAA.txt"), b"x").unwrap();
         std::fs::write(bin.join("$IAAAAAA.txt"), b"info").unwrap();

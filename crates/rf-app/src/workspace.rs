@@ -2133,6 +2133,16 @@ pub fn route_ipc_shown(msg: String, cx: &mut App) -> bool {
         crate::hyperdownload::follow(gid.to_string(), cx);
         return true;
     }
+    // a .torrent file or magnet: link handed to rustyfiles for folder/category prompting
+    if let Some(target) = msg.trim().strip_prefix(crate::hyperdownload::OPEN_PREFIX) {
+        crate::hyperdownload::open_target(target.to_string(), cx);
+        return true;
+    }
+    // a native toast forwarded by HyperDownload while rustyfiles is already running
+    if let Some(b64) = msg.trim().strip_prefix(crate::hyperdownload::TOAST_IPC_PREFIX) {
+        crate::hyperdownload::handle_toast_ipc(b64, cx);
+        return true;
+    }
     crate::shell::desktop::open::mark("main: the line to open a place arrived");
     let (msg, ours) = match msg.strip_prefix(SELECT_TAB_PREFIX) {
         Some(file) => (format!("{SELECT_PREFIX}{file}"), true),
@@ -9354,7 +9364,7 @@ impl Workspace {
             head = head.child(self.sidebar_item(
                 "sb-downloads".into(),
                 L::ArrowDownToLine,
-                crate::downloads_view::ember(),
+                p.accent,
                 "hyperdownload".into(),
                 Location::Downloads,
                 cur == Location::Downloads,
@@ -12327,7 +12337,7 @@ impl Render for Workspace {
         }
         // the hosted preview handler is a separate window: hide it whenever something of ours
         // could be under it (pane closed, a dialog or the Status Center open, palette, bulk rename)
-        let overlay_open = self.dialog.is_some() || crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.quick_jump.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx) || crate::torrent_choice::is_open(window, cx);
+        let overlay_open = self.dialog.is_some() || crate::prompt::current(window, cx).is_some() || crate::conflict_dialog::current(window, cx).is_some() || self.ops.read(cx).open || self.palette.is_some() || self.quick_jump.is_some() || self.bulk.is_some() || crate::organizer::is_open(window, cx) || crate::prop_chooser::is_open(window, cx);
         let covered = !pane_shown || overlay_open || self.quick_look.is_some();
         self.preview.update(cx, |pv, _| pv.set_occluded(covered));
         // the window the shell engine's questions belong to (issue 187: they opened behind it)
@@ -12924,7 +12934,6 @@ impl Render for Workspace {
             .children(crate::select_box::overlay(window, cx))
             .children(crate::prompt::current(window, cx))
             .children(crate::prop_chooser::overlay(window, cx))
-            .children(crate::torrent_choice::overlay(window, cx))
             .children(crate::conflict_dialog::current(window, cx))
             .children(crate::organizer::overlay(window, cx))
             .children(self.bulk.clone().map(|br| {

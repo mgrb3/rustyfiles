@@ -256,7 +256,7 @@ const FIELD_NAMES: &[&str] = &[
     "desktop_icon_control_panel", "desktop_show_icons", "desktop_corner_radius", 
     "desktop_live_wallpaper", "live_wallpaper_offered", "live_wallpaper_notice_due", 
     "desktop_copy_windows", "ferry_enabled", "ferry_visibility", "ferry_name", "ferry_inbox", 
-    "hd_downloads", "ferry_auto_accept_trusted", "show_whats_new", "whats_new_seen", 
+    "hd_downloads", "hd_ask_folder", "hd_speed_limit_kbps", "hd_turtle_enabled", "hd_turtle_dl_kbps", "hd_turtle_ul_kbps", "hd_turtle_schedule_enabled", "hd_turtle_schedule_start", "hd_turtle_schedule_end", "hd_turtle_schedule_days", "hd_auto_extract", "hd_auto_extract_recycle", "hd_notify_enabled", "hd_notify_sound", "hd_notify_only_background", "hd_context_menu", "hd_bring_to_front", "hd_existing_file", "hd_recycle_bin_action", "hd_autostart_unfinished_torrents", "hd_max_concurrent", "ferry_auto_accept_trusted", "show_whats_new", "whats_new_seen", 
     "accent_active_tab", "accent_address_bar", "accent_commandbar", "archive_choices", "cursor_blur", "cursor_blur_hide", "cursor_blur_length", "cursor_blur_opacity", "cursor_blur_speed", "cursor_shake", "details_name_only", "dialog_placement", "dock_backdrop_hide_maximized", "dock_bar_app_theme", "dock_hyperisland", "dock_hyperisland_lock_keys", "dock_icon_shadow", "dock_keep_thin_on_hover", "dock_middle_low", "dock_language_hint", "dock_left_centre", "dock_left_centre_space", "dock_reveal_delay", "dock_show_task_manager", "dock_start_app_overview", "dock_start_icon", "dock_tray_all_icons", "dock_volume_mixer", "dock_win_search", "dock_window_titles", "double_click_closes_tab", "folder_animations", "folder_size_on_hover", "heatmap_style", "hg_flat_maximized", "home_drives_list", "new_tabs_beside", "paste_image_format", "preview_autoplay_video", "preview_compare", "preview_narrow_mode", "quicklook_path", "seasonal_decor_no_dock", "seasonal_reset_done", "shell_volume_keys", "sidebar_groups_on", "sidebar_recent", "snip_sound", "space_seer", "usb_stop_hotkey", "usb_stop_hotkey_keys", "vertical_tabs", "vertical_tabs_collapsed", "vertical_tabs_width",
 ];
 
@@ -303,7 +303,7 @@ const FIELDS_ON: &[(Sub, &[&str])] = &[
     (Sub::LookWindow, &["directlook_enabled", "look_pictures_open", "space_quicklook"]),
     (Sub::LookContent, &[]),
     (Sub::LookTypes, &[]),
-    (Sub::Addons, &["addons_auto_update", "hd_downloads", "hd_own_window", "hd_torrent_notices", "hd_downloads_in_tab", "hypertask_key", "hypersnip_snip", "hyperdrive_enabled", "hyperdrive_letters"]),
+    (Sub::Addons, &["addons_auto_update", "hd_ask_folder", "hd_auto_extract", "hd_auto_extract_recycle", "hd_autostart_unfinished_torrents", "hd_bring_to_front", "hd_context_menu", "hd_downloads", "hd_downloads_in_tab", "hd_existing_file", "hd_max_concurrent", "hd_notify_enabled", "hd_notify_only_background", "hd_notify_sound", "hd_own_window", "hd_recycle_bin_action", "hd_speed_limit_kbps", "hd_torrent_notices", "hd_turtle_dl_kbps", "hd_turtle_enabled", "hd_turtle_schedule_days", "hd_turtle_schedule_enabled", "hd_turtle_schedule_end", "hd_turtle_schedule_start", "hd_turtle_ul_kbps", "hypertask_key", "hypersnip_snip", "hyperdrive_enabled", "hyperdrive_letters"]),
     (Sub::Ferry, &["ferry_auto_accept_trusted", "ferry_enabled", "ferry_visibility"]),
     (Sub::Organizer, &[]),
     (Sub::Performance, &["renderer", "show_perf_info", "thumb_cache_mb", "thumb_disk_cache", "thumb_disk_mb"]),
