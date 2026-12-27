@@ -1441,14 +1441,37 @@ pub fn free_disk_space(_dir: &Path) -> Option<u64> {
     None
 }
 
-/// Says no when a torrent's chosen files do not fit in `dir` (hyperdownload looks at web downloads only). Files that are there
-/// already are only checked, so then it is not asked. Blocking.
+/// What each of a torrent's files already takes on the disk under `dir`, for the free space questions: to seed files that are there,
+/// or to go on after a reinstall, needs little or no room. What the disk holds, not the length: an unfinished file has its full length
+/// from the start. Several files lie in a folder of the torrent's name, as hyperdownload saves them. Blocking.
+pub(crate) fn torrent_bytes_there(name: &str, files: &[(String, u64)], dir: &Path) -> Vec<u64> {
+    let root = match files.len() {
+        0 | 1 => Some(dir.to_path_buf()),
+        _ => safe_filename_component(name).map(|n| dir.join(n)),
+    };
+    let Some(root) = root.filter(|r| r.is_dir()) else { return vec![0; files.len()] };
+    files
+        .iter()
+        .map(|(path, len)| {
+            let file = root.join(path);
+            let Some(plain) = std::fs::metadata(&file).ok().filter(|m| m.is_file()).map(|m| m.len()) else { return 0 };
+            rf_win::fileinfo::held_bytes(&file).unwrap_or(plain).min(*len)
+        })
+        .collect()
+}
+
+/// Says no when what is still missing of a torrent's chosen files does not fit in `dir` (hyperdownload looks at web downloads only).
+/// Blocking.
 fn room_for_torrent(torrent: &[u8], chosen: Option<&[usize]>, dir: &Path) -> anyhow::Result<()> {
     let Some((name, files)) = torrent_file_list(torrent) else { return Ok(()) };
-    let need: u64 = files.iter().enumerate().filter(|(i, _)| chosen.is_none_or(|c| c.contains(i))).map(|(_, (_, n))| *n).sum();
-    if dir.join(&name).exists() || files.iter().any(|(p, _)| dir.join(p).exists()) {
-        return Ok(());
-    }
+    let there = torrent_bytes_there(&name, &files, dir);
+    let need: u64 = files
+        .iter()
+        .zip(there)
+        .enumerate()
+        .filter(|(i, _)| chosen.is_none_or(|c| c.contains(i)))
+        .map(|(_, ((_, len), there))| len - there)
+        .sum();
     if let Some(free) = free_disk_space(dir).filter(|free| need > *free) {
         anyhow::bail!(
             "{}",
@@ -5519,6 +5542,24 @@ fn download_source_with_options_and_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A torrent whose files are there, whole or in part, asks room only for the rest (the question on hyperdownload's PR 48).
+    #[test]
+    fn a_torrents_files_on_the_disk_need_no_room() {
+        let dir = std::env::temp_dir().join(format!("rf-torrent-there-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Show").join("S1")).unwrap();
+        std::fs::write(dir.join("Show").join("S1").join("a.mkv"), vec![1u8; 300_000]).unwrap();
+        std::fs::write(dir.join("Show").join("b.mkv"), vec![1u8; 100_000]).unwrap();
+        // the same name beside the torrent's folder is another file
+        std::fs::write(dir.join("c.mkv"), vec![1u8; 100_000]).unwrap();
+        let files = [("S1/a.mkv".to_string(), 300_000), ("b.mkv".to_string(), 400_000), ("c.mkv".to_string(), 100_000)];
+        assert_eq!(torrent_bytes_there("Show", &files, &dir), [300_000, 100_000, 0]);
+        assert_eq!(torrent_bytes_there("Other", &files, &dir), [0, 0, 0]);
+        // a torrent of one file lies in the folder itself; a longer file counts for no more than the torrent's
+        assert_eq!(torrent_bytes_there("c.mkv", &[("c.mkv".to_string(), 60_000)], &dir), [60_000]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_busy_add_on_is_not_a_dead_one() {

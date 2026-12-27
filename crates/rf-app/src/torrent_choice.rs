@@ -607,6 +607,12 @@ impl Tree {
         self.checked.iter().zip(&self.sizes).filter(|(c, _)| **c).map(|(_, b)| *b).sum()
     }
 
+    /// What is still to be written of the ticked files, with `there` bytes of each on the disk already.
+    pub fn missing_bytes(&self, there: &[u64]) -> u64 {
+        let held = there.iter().copied().chain(std::iter::repeat(0));
+        self.checked.iter().zip(&self.sizes).zip(held).filter(|((c, _), _)| **c).map(|((_, b), t)| b.saturating_sub(t)).sum()
+    }
+
     /// The count of ticked files without allocating a `Vec`.
     pub fn chosen_count(&self) -> usize {
         self.checked.iter().filter(|c| **c).count()
@@ -743,6 +749,9 @@ struct ChoiceView {
     default_dir: PathBuf,
     current_dir: PathBuf,
     cached_free: (PathBuf, Option<u64>),
+    /// The torrent's files, and what of each lies in the folder of the first field already (`None` while it is looked up).
+    files: std::sync::Arc<Vec<(String, u64)>>,
+    cached_there: (PathBuf, Option<Vec<u64>>),
     user_picked_dir: bool,
     needs_subfolder_option: bool,
     default_subfolder_ok: bool,
@@ -848,6 +857,8 @@ impl ChoiceView {
             default_dir,
             current_dir,
             cached_free,
+            files: std::sync::Arc::new(files),
+            cached_there: (PathBuf::new(), None),
             user_picked_dir: false,
             needs_subfolder_option,
             default_subfolder_ok,
@@ -943,6 +954,28 @@ impl ChoiceView {
         self.cached_free.1
     }
 
+    /// What is still to be written of the ticked files into the folder chosen now; `None` until the folder was looked at, in the
+    /// background as above.
+    fn missing_bytes(&mut self, cx: &mut Context<Self>) -> Option<u64> {
+        let dir = self.effective_dir(cx);
+        if self.cached_there.0 != dir {
+            self.cached_there = (dir.clone(), None);
+            let (name, files) = (self.name.clone(), self.files.clone());
+            cx.spawn(async move |this, cx| {
+                let look = dir.clone();
+                let there = cx.background_executor().spawn(async move { crate::hyperdownload::torrent_bytes_there(&name, &files, &look) }).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.cached_there.0 == dir {
+                        v.cached_there.1 = Some(there);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.cached_there.1.as_ref().map(|there| self.tree.missing_bytes(there))
+    }
+
     fn download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = self.tree.chosen();
         if chosen.is_empty() {
@@ -961,8 +994,8 @@ impl ChoiceView {
         } else {
             self.current_dir.clone()
         };
-        let need = self.tree.chosen_bytes();
-        if need > 0
+        // (not known yet: the download looks once more before it starts)
+        if let Some(need) = self.missing_bytes(cx)
             && let Some(free) = self.free_bytes(&self.current_dir.clone(), cx)
             && need > free
         {
@@ -1093,7 +1126,7 @@ impl Render for ChoiceView {
         // Query/cache volume free space by `self.current_dir` (never by the typed subfolder name) so typing doesn't hit Win32 per keystroke.
         let base_dir = self.current_dir.clone();
         let free = self.free_bytes(&base_dir, cx);
-        let not_enough = free.is_some_and(|f| bytes > f);
+        let not_enough = free.zip(self.missing_bytes(cx)).is_some_and(|(free, need)| need > free);
         let summary = format!("{chosen_count} / {} · {}", self.tree.checked.len(), rf_core::format::size(bytes));
         let rows_for_list = rows.clone();
         let matched_for_list = matched.clone();
@@ -1662,6 +1695,8 @@ mod tests {
         t.set_all(true);
         assert_eq!(t.chosen(), [0, 1, 2]);
         assert_eq!(t.chosen_bytes(), 30);
+        assert_eq!(t.missing_bytes(&[]), 30);
+        assert_eq!(t.missing_bytes(&vec![4; t.checked.len()]), 30 - 4 * t.chosen_count() as u64);
     }
 
     #[test]
