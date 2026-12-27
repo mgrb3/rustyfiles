@@ -786,6 +786,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Kaynak kodu", "Source code"),
     ("Yeni eklentiler çıkınca burada görünür.", "New add-ons show up here when they come out."),
     ("hyperdownload ayarları", "hyperdownload settings"),
+    ("hyperdownload kapandı", "hyperdownload was closed"),
     ("Google Drive, OneDrive, Dropbox ve diğer bulut hesaplarınızdaki klasörlere göz atın ve dosya aktarın.", "Browse cloud folders and transfer files with Google Drive, OneDrive, Dropbox and other providers."),
     ("hyperdrive, rclone kullanır. Bulut klasörlerini sekmelerde açabilir, aktarımları Durum Merkezi'nde izleyebilirsiniz. hyperdrive'ı kaldırsanız da hesaplarınız rclone yapılandırmasında kalır.", "hyperdrive uses rclone. Open cloud folders in tabs and follow transfers in the Status Center. Removing hyperdrive keeps your accounts in the separate rclone configuration."),
     ("Kurulumdan sonra aşağıdaki “hyperdrive hesaplarını göster” seçeneğini açın. Bir hesap ekleyip kenar çubuğundan seçin.", "After installation, turn on “Show hyperdrive accounts” below. Add an account, then select it in the sidebar."),

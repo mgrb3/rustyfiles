@@ -346,9 +346,21 @@ fn read_rpc(dir: &Path) -> Option<Rpc> {
     Some(Rpc { port: u16::try_from(v.get("port")?.as_u64()?).ok()?, token: v.get("token")?.as_str()?.to_string() })
 }
 
+/// Whether the program behind `r` is there. One that is too busy to answer in time is: taken for a dead one, a second was started
+/// beside it on the same data (the add-on's own look does the same, its issue 35).
 fn answers(r: &Rpc) -> bool {
-    r.call("aria2.getVersion", vec![]).is_ok()
+    alive(&r.call("aria2.getVersion", vec![]))
 }
+
+fn alive(answer: &Result<Value, String>) -> bool {
+    match answer {
+        Ok(_) => true,
+        Err(e) => e.starts_with("timeout"),
+    }
+}
+
+/// How long an add-on that does not answer is asked before it is looked for anew.
+const GONE_AFTER: Duration = Duration::from_secs(5);
 
 /// The running add-on, if it is running (it is not started: a page that only looks must not start it). Blocking: off the UI thread.
 pub fn running() -> Option<Rpc> {
@@ -630,7 +642,7 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
         title,
         move |t: Arc<rf_win::fileops::Tracker>| {
             let card = card_of_thread;
-            let rpc = match connect() {
+            let mut rpc = match connect() {
                 Ok(r) => r,
                 Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
                 Err(Unavailable::NoAnswer(e)) => anyhow::bail!("{e}"),
@@ -652,6 +664,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
             let mut told_start = false;
             let mut watch_path: Option<(PathBuf, String, usize)> = None;
             let mut mark = PartMark(None);
+            // since when the add-on has not answered
+            let mut silent: Option<Instant> = None;
             loop {
                 std::thread::sleep(Duration::from_millis(300));
                 if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -661,10 +675,29 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 }
                 let want_pause = t.paused.load(std::sync::atomic::Ordering::Relaxed);
                 if want_pause != paused {
-                    let _ = rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]);
-                    paused = want_pause;
+                    // (asked again the next time round when it did not get through)
+                    if rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]).is_ok() {
+                        paused = want_pause;
+                    }
                 }
-                let Ok(v) = rpc.call("aria2.tellStatus", vec![json!(gid)]) else { continue };
+                let v = match rpc.call("aria2.tellStatus", vec![json!(gid)]) {
+                    Ok(v) => v,
+                    // taken off its list elsewhere (its own window, another rustyfiles): nothing left to follow
+                    Err(e) if e == "no such download" => return Ok(false),
+                    Err(_) => {
+                        // It ended, or was started again with another port and secret: the card asked the old one for ever.
+                        let since = *silent.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= GONE_AFTER {
+                            match running() {
+                                Some(r) => rpc = r,
+                                None => anyhow::bail!("{}", crate::t!("hyperdownload kapandı")),
+                            }
+                            silent = None;
+                        }
+                        continue;
+                    }
+                };
+                silent = None;
                 let s = seen(&v);
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the card shows this same speed as the Downloads page (issue 5687)
@@ -804,6 +837,14 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_add_on_is_not_a_dead_one() {
+        assert!(super::alive(&Ok(json!({}))));
+        assert!(super::alive(&Err("timeout: global".into())));
+        assert!(!super::alive(&Err("io: Connection refused".into())));
+        assert!(!super::alive(&Err("Unauthorized".into())), "another program has the port now");
+    }
 
     /// A download taken from the browser keeps its address, not its GID; a link or a torrent file keeps what it was started with.
     #[test]
