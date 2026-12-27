@@ -80,6 +80,7 @@ pub(super) struct BandFade {
 
 /// How long the released rubber band takes to fade by default (Kirigami's short duration, Plasma's rubber band).
 /// Settings, Appearance, "Desktop selection fade" changes it; 0 is gone at once.
+#[cfg(test)]
 pub(super) const BAND_FADE_MS: f32 = 100.0;
 
 /// The corner radius of the rubber band (Kirigami's corner radius), never more than half the smaller side.

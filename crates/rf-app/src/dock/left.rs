@@ -143,6 +143,7 @@ pub(super) fn pins_extra(n: usize) -> f32 {
 }
 
 /// The island's width with `pins` launchers at its right end, on the home dock and on the others alike (issue 3072).
+#[cfg(test)]
 fn island_width(base: f32, pins: usize) -> f32 {
     base + pins_extra(pins)
 }
@@ -189,10 +190,6 @@ impl LeftIsland {
         me.sync_hover_grow(cx);
         me.set_weather_source(city, location, cx);
         me
-    }
-
-    pub fn width(&self) -> f32 {
-        island_width(self.base_width(), self.pins_n)
     }
 
     pub(super) fn rehost(&mut self, glass: Rc<RefCell<IslandGlass>>, cx: &mut Context<Self>) {
@@ -276,16 +273,6 @@ impl LeftIsland {
     /// How many launchers stand at the island's right end (the pinned apps that are not running, with `dock_pins_left`).
     pub(super) fn pins(&self) -> usize {
         self.pins_n
-    }
-
-    /// The width without the launchers: the padding, the logo, the search, the weather on the home dock, the padding.
-    fn base_width(&self) -> f32 {
-        if !self.mon.is_home() {
-            // (no weather here: it is the primary monitor's)
-            return plan::left_width_secondary(self.search);
-        }
-        let temp = self.weather.map(|o| o.text_in(self.fahrenheit));
-        plan::left_width_lines(temp.as_deref(), self.condition_text())
     }
 
     /// The left button went down on a launcher. Nothing shows yet: it is a click until the pointer moves away. From here the pointer

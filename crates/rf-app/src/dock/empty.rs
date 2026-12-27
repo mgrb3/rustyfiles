@@ -52,6 +52,7 @@ pub struct TrayShape {
 /// The right island's controls: the tray strip's cells and chevron (when there is a strip, which makes the island `tray_extra` units
 /// wider), the island's own `buttons` (network, volume, Windows Security, safe removal: as many as it shows now, whichever they are),
 /// the clock and the bell, in the order and at the distances `right.rs` builds them.
+#[cfg(test)]
 pub fn right_controls(clock_width: f32, tray: Option<TrayShape>, tray_extra: f32, buttons: usize) -> Vec<Box4> {
     right_controls_with(clock_width, tray, tray_extra, &vec![plan::BUTTON; buttons])
 }

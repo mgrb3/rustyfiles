@@ -559,21 +559,14 @@ fn shell_switch_on() -> bool {
     std::env::current_exe().ok().and_then(|e| rf_win::shell_switch::guard_next_to(&e)).is_some_and(|g| rf_win::shell_switch::is_on(&g))
 }
 
-/// Whether the shell host started by rustyfiles' guard owns the dock in this session, so that the sign-in start must not start one
-/// too: the shell switch is on and Explorer is not the shell (at sign-in no shell window exists yet, which counts as "not Explorer").
-/// Pure.
+/// Whether the guard owns the Dock in this session. The Winlogon switch may already have been turned off for the next sign-in
+/// while this session still has no Explorer shell. A running guard proves that case. Pure part: [`shell_session`].
 ///
 /// WHY (issue 1150: with the shell switch on, "Open rustyfiles when Windows starts" on and the dock on, sign-in fell back to
 /// Explorer). Winlogon starts the guard, which starts the shell host; the Run entry and the logon task start `--background`, whose
 /// `start_early` started a second dock host when the first was not answering on its pipe yet. The two fought over the single
 /// instance, one exited with "clean" and the guard took Explorer back. Switched on in the middle of an Explorer session (it
 /// counts from the next sign-in) the dock is started as before.
-fn shell_owns_the_dock(switch_on: bool, explorer_is_shell: bool) -> bool {
-    switch_on && !explorer_is_shell
-}
-
-/// Whether the guard owns the Dock in this session. The Winlogon switch may already have been turned off for the next sign-in
-/// while this session still has no Explorer shell. A running guard proves that case. Pure part: [`shell_session`].
 pub fn shell_session_owns_the_dock() -> bool {
     // (beside Explorer, which is nearly every session, the answer is no at once: the process list `guard_running` may read is only
     // looked at in the one case it decides, since the Settings page asks this on the interface thread, once)
@@ -688,9 +681,6 @@ mod tests {
     /// Issue 1150: in a session whose shell is rustyfiles the sign-in start leaves the dock to the guard.
     #[test]
     fn the_sign_in_start_leaves_the_dock_to_the_shell_guard() {
-        assert!(shell_owns_the_dock(true, false), "shell mode: the guard's host owns the dock");
-        assert!(!shell_owns_the_dock(true, true), "switched on during an Explorer session: started as before");
-        assert!(!shell_owns_the_dock(false, false) && !shell_owns_the_dock(false, true), "no shell mode: as before");
         assert!(shell_session(false, true, true), "shell mode was turned off for the next sign-in: this session still belongs to the guard");
         assert!(!shell_session(true, false, true), "Explorer is the shell: the Dock switch works as before");
         assert!(!shell_session(false, true, false), "another shell and no guard of ours: the Dock switch works as before");
