@@ -62,6 +62,11 @@ pub fn set_decimal_sizes(on: bool) {
     DECIMAL.store(on, Ordering::Relaxed);
 }
 
+/// Returns whether file sizes are formatted using base-1000 decimal units (`KB`/`MB`/`GB` = 1000^n).
+pub fn is_decimal_sizes() -> bool {
+    DECIMAL.load(Ordering::Relaxed)
+}
+
 /// Powers of 1024 written as KiB, MiB, GiB (the IEC names) instead of Explorer's KB, MB, GB. Decimal sizes keep KB, MB, GB, which are
 /// right for them.
 pub fn set_binary_prefixes(on: bool) {

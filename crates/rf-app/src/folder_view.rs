@@ -19,6 +19,7 @@ use rf_ui::{Icon, IconName as L, tokens::icon};
 use rf_ui::input::InputState;
 use gpui::*;
 use rf_core::entry::Filter;
+use rf_core::history::is_library_file;
 use rf_core::{Entry, History, Location, SortDir, SortKey, SortSpec, SortThen, format};
 use rf_ui::size::{RenameSize, rename_frame, row_rename_frame};
 use rf_ui::tokens::input::RENAME_SLOT;
@@ -3693,7 +3694,7 @@ impl FolderView {
                         row_icons.side,
                         e.link,
                         overlay,
-                    ), self.part_frac(ei))).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
+                    ), self.part_frac(ei), p.accent)).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
                     .children(sync_mark)
                     .child(name_el)
                     .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
@@ -3917,6 +3918,13 @@ impl FolderView {
         self._bin_sub = Some(cx.observe(&rv, |_, _, cx| cx.notify()));
         self.recycle = Some(rv.clone());
         rv
+    }
+
+    pub(crate) fn bin_settings_dialog(&self, cx: &App) -> Option<Entity<crate::recycle_settings_view::BinSettingsDialog>> {
+        match (self.location(), &self.recycle) {
+            (Location::RecycleBin, Some(bin)) => bin.read(cx).settings_dialog(),
+            _ => None,
+        }
     }
 
     /// An arrow key while the Recycle Bin page is shown (issue 4440): the bin page moves its own selection. The page
@@ -5206,20 +5214,29 @@ impl FolderView {
                             .iter()
                             .filter(|d| rf_core::entry::fold_case(&d.name) == name || rf_core::entry::fold_case(&crate::i18n::td(&d.name)) == name)
                             .flat_map(|d| store.paths_with(d.id))
-                            .filter(|p| p.starts_with(&root))
                             .collect()
                     };
-                    let all = || -> Vec<PathBuf> { store.defs.iter().flat_map(|d| store.paths_with(d.id)).filter(|p| p.starts_with(&root)).collect() };
+                    let all = || -> Vec<PathBuf> { store.defs.iter().flat_map(|d| store.paths_with(d.id)).collect() };
                     crate::tags::eval_query(&crate::tags::parse_query(expr), &with, &all)
                 })
             };
             std::thread::Builder::new()
                 .name("rf-search".into())
                 .spawn(move || {
+                    // a library is searched in each of its folders
+                    let roots = if is_library_file(&root) {
+                        let Some(lib) = rf_win::libraries::load(&root) else {
+                            let _ = tx.unbounded_send(Msg::Done(Err("Kütüphane açılamadı".into())));
+                            return;
+                        };
+                        separate_folders(lib.folders)
+                    } else {
+                        vec![root.clone()]
+                    };
                     if let Some(paths) = tag_paths {
                         let mut es = Vec::new();
                         let mut ps: Vec<Arc<std::path::Path>> = Vec::new();
-                        for p in paths {
+                        for p in paths.into_iter().filter(|p| roots.iter().any(|r| p.starts_with(r))) {
                             #[cfg(windows)]
                             use std::os::windows::fs::MetadataExt;
                             let Ok(m) = std::fs::metadata(&p) else { continue };
@@ -5253,131 +5270,20 @@ impl FolderView {
                         let _ = tx.unbounded_send(Msg::Done(r.map_err(|e| format!("{e:#}"))));
                         return;
                     }
-                    // 1. our name index (milliseconds) when it covers this folder
-                    let glob = query.contains(['*', '?']);
-                    // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
-                    // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
-                    let own = crate::search_kinds::expand(&query);
-                    let mut seen: Option<std::collections::HashSet<String>> = None;
-                    let mut found = 0usize;
-                    let t_index = std::time::Instant::now();
-                    let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
-                    // No folder (a search started on Home, issue 377): every drive our name index covers, and only that (there is no
-                    // folder to ask Windows' search about or to walk).
-                    if root.as_os_str().is_empty() {
-                        let mut paths = Vec::new();
-                        for (drive, state, _, _) in rf_win::indexer::status() {
-                            if state == rf_win::indexer::State::Ready
-                                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, max_results.saturating_sub(paths.len()))
-                            {
-                                paths.extend(found);
-                            }
+                    let (mut total, mut last_err) = (0usize, None);
+                    for root in &roots {
+                        let room = max_results.saturating_sub(total);
+                        if room == 0 {
+                            break;
                         }
-                        let n = send_index_hits(&paths, &tx, &cancel);
-                        log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
-                        let _ = tx.unbounded_send(Msg::Done(Ok(n)));
-                        return;
-                    }
-                    // (Windows Search gave up on: the walk keeps saying so)
-                    let mut windows_silent = false;
-                    if let Some(paths) = rf_win::indexer::search(&own, &root, include_hidden, max_results) {
-                        let looked_up = t_index.elapsed();
-                        found = send_index_hits(&paths, &tx, &cancel);
-                        log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
-                        seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
-                    }
-                    // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
-                    //    our index, only what it adds (matches inside files)
-                    // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
-                    // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
-                    let indexed = use_index && !glob && {
-                        let r = root.clone();
-                        within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
-                            log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
-                            false
-                        })
-                    };
-                    if indexed {
-                        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Windows));
-                        let tx2 = tx.clone();
-                        let seen2 = seen.clone();
-                        let (root2, query2, cancel2) = (root.clone(), query.clone(), cancel.clone());
-                        // its own stop, so that a search that gives nothing for long can be left
-                        let given_up = Arc::new(AtomicBool::new(false));
-                        let given_up2 = given_up.clone();
-                        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                        let delivered2 = delivered.clone();
-                        let (done_tx, done_rx) = std::sync::mpsc::channel();
-                        let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
-                            let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
-                            let r = rf_win::wsearch::search(&root2, &query2, max_results, &stop, &mut |hits| {
-                                delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
-                                let mut es = Vec::with_capacity(hits.len());
-                                let mut ps = Vec::with_capacity(hits.len());
-                                for h in hits {
-                                    if !include_hidden && h.entry.is_hidden() {
-                                        continue;
-                                    }
-                                    if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
-                                        continue;
-                                    }
-                                    let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-                                    ps.push(parent);
-                                    es.push(h.entry);
-                                }
-                                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                            });
-                            let _ = done_tx.send(r.map(|n| n as usize).map_err(|e| format!("{e:#}")));
-                        });
-                        let started = std::time::Instant::now();
-                        let r = loop {
-                            match done_rx.recv_timeout(Duration::from_millis(250)) {
-                                Ok(r) => break Some(r),
-                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Some(Err("the Windows Search thread ended".into())),
-                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                            }
-                            if cancel.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if delivered.load(Ordering::Relaxed) == 0 && started.elapsed() >= WSEARCH_SILENCE {
-                                given_up.store(true, Ordering::Relaxed);
-                                let _ = tx.unbounded_send(Msg::Stage(SearchStage::WindowsSilent));
-                                windows_silent = true;
-                                log::warn!("search: Windows Search gave nothing for \"{query}\" in {} s; walking instead", WSEARCH_SILENCE.as_secs());
-                                break None;
-                            }
-                        };
-                        match r {
-                            Some(Ok(n)) => {
-                                let _ = tx.unbounded_send(Msg::Done(Ok(n + found)));
-                                return;
-                            }
-                            Some(Err(e)) if seen.is_none() => log::warn!("index search failed, walking instead: {e}"),
-                            Some(Err(e)) => log::warn!("Windows Search failed: {e}"),
-                            None => {}
+                        match search_under(root, &query, include_hidden, use_index, room, &tx, &cancel) {
+                            Some(Ok(n)) => total += n,
+                            Some(Err(e)) => last_err = Some(e),
+                            None => return,
                         }
                     }
-                    if seen.is_some() {
-                        let _ = tx.unbounded_send(Msg::Done(Ok(found)));
-                        return;
-                    }
-                    // 3. walking the disk
-                    if !windows_silent {
-                        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
-                    }
-                    let q = rf_win::search::SearchQuery { root, pattern: own, include_hidden, max_results };
-                    let tx2 = tx.clone();
-                    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
-                        let mut es = Vec::with_capacity(hits.len());
-                        let mut ps = Vec::with_capacity(hits.len());
-                        for h in hits {
-                            let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
-                            ps.push(parent);
-                            es.push(h.entry);
-                        }
-                        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
-                    });
-                    let _ = tx.unbounded_send(Msg::Done(r.map(|s| s.hits as usize).map_err(|e| e.to_string())));
+                    // (a folder that cannot be read does not hide what the library's others have)
+                    let _ = tx.unbounded_send(Msg::Done(if total == 0 { last_err.map_or(Ok(0), Err) } else { Ok(total) }));
                 })
                 .ok();
         } else {
@@ -6756,13 +6662,14 @@ fn known_kind(p: &std::path::Path) -> Option<KnownKind> {
             .filter_map(|(k, kind)| k.path().map(|p| (p, kind)))
             .collect()
     });
-    let lower = |q: &std::path::Path| q.to_string_lossy().to_lowercase();
+    // (compared as paths: the folders inside it are after a `\\` on Windows and after a `/` elsewhere)
+    let lower = |q: &std::path::Path| std::path::PathBuf::from(q.to_string_lossy().to_lowercase());
     let here = lower(p);
     paths.iter().find_map(|(root, kind)| {
         let r = lower(root);
         match kind {
             KnownKind::Downloads => (here == r).then_some(*kind),
-            KnownKind::Pictures => (here == r || here.starts_with(&format!("{r}\\"))).then_some(*kind),
+            KnownKind::Pictures => here.starts_with(&r).then_some(*kind),
         }
     })
 }
@@ -6947,13 +6854,18 @@ impl FolderView {
         }
     }
 
+    /// The place a search with this `root` was started from, for leaving it.
+    pub(crate) fn places_searched(&self, root: PathBuf, cx: &App) -> Location {
+        self.places.read(cx).searched(root)
+    }
+
     /// The search box while it is typed in: the results under `root` take the folder's place, and each further change takes the
     /// place of the one before, so Back leaves the search in one step. An empty `q` goes back to the folder.
     pub fn live_search(&mut self, root: PathBuf, q: String, cx: &mut Context<Self>) {
         let searching = matches!(self.location(), Location::Search { .. });
         let to = match q.is_empty() {
             false => Location::Search { root, query: q },
-            true if searching && !root.as_os_str().is_empty() => Location::Path(root),
+            true if searching && !root.as_os_str().is_empty() => self.places.read(cx).searched(root),
             true => return,
         };
         if *self.location() == to {
@@ -8242,7 +8154,7 @@ impl FolderView {
         };
         let overlay = self.overlay_of(ei, visual_px, cx);
         let e = &self.entries[ei as usize];
-        let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei));
+        let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei), p.accent);
         let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
         let e = &self.entries[ei as usize];
         // Settings › "Colour file names by type": the theme's colour for the name (issue 2324)
@@ -12474,7 +12386,7 @@ impl FolderView {
                             row_icons.side,
                             e.link,
                             overlay,
-                        ), self.part_frac(ei))).map(|d| if names_only {
+                        ), self.part_frac(ei), p.accent)).map(|d| if names_only {
                             Self::name_target(d, vi, ei, true, hover_select, hand, cx)
                         } else { d.into_any_element() }))
                         .child(name_el)
@@ -16138,11 +16050,6 @@ fn is_lnk(path: &std::path::Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
-/// Whether `path` names a Windows library (`.library-ms`), by its name only.
-fn is_library_file(path: &std::path::Path) -> bool {
-    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("library-ms"))
-}
-
 /// The folder a `.lnk` file points at, if it points at one (reads the link and asks the disk: call it off the UI thread).
 pub(crate) fn shortcut_folder(link: &std::path::Path) -> Option<PathBuf> {
     rf_win::shortcut::resolve(link).ok().map(|i| i.target).filter(|t| !t.as_os_str().is_empty() && t.is_dir())
@@ -16607,12 +16514,16 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &CopyToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Move, cx)))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {
-                if !this.bin_delete(w, cx) {
+                if let Some(dv) = this.downloads.clone().filter(|_| matches!(this.location(), Location::Downloads)) {
+                    dv.update(cx, |v, cx| v.trigger_delete_key(w, cx));
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(false, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &DeletePermanently, w, cx| {
-                if !this.bin_delete(w, cx) {
+                if let Some(dv) = this.downloads.clone().filter(|_| matches!(this.location(), Location::Downloads)) {
+                    dv.update(cx, |v, cx| v.trigger_delete_key(w, cx));
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(true, w, cx)
                 }
             }))
@@ -18211,7 +18122,7 @@ fn faded(icon: AnyElement, dim: bool, size: Pixels) -> AnyElement {
     div().flex().flex_shrink_0().size(size).items_center().justify_center().overflow_hidden().opacity(0.5).child(icon).into_any_element()
 }
 
-fn download_marked(icon: AnyElement, frac: Option<f32>) -> AnyElement {
+fn download_marked(icon: AnyElement, frac: Option<f32>, accent: Hsla) -> AnyElement {
     let Some(f) = frac else { return icon };
     div()
         .relative()
@@ -18226,7 +18137,7 @@ fn download_marked(icon: AnyElement, frac: Option<f32>) -> AnyElement {
                 .h(px(2.))
                 .rounded_full()
                 .bg(gpui::rgba(0x8080_8055))
-                .child(div().h_full().rounded_full().bg(crate::downloads_view::ember()).w(relative(f.clamp(0.02, 1.)))),
+                .child(div().h_full().rounded_full().bg(accent).w(relative(f.clamp(0.02, 1.)))),
         )
         .into_any_element()
 }
@@ -18669,6 +18580,153 @@ const PHOTO_ROW_STEP: isize = 1 << 20;
 /// How long a Windows Search query may give nothing before the disk is walked instead (issue 67). A query that answers at all is
 /// waited for to its end.
 const WSEARCH_SILENCE: Duration = Duration::from_secs(8);
+
+/// The folders of a library to search, without those that lie inside another of them: their files would be found twice.
+fn separate_folders(folders: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for f in folders {
+        if out.iter().any(|o| f.starts_with(o)) {
+            continue;
+        }
+        out.retain(|o| !o.starts_with(&f));
+        out.push(f);
+    }
+    out
+}
+
+/// One folder of a search, on the search's own thread: the hits go to `tx`, the answer is how many there were. `None`: cancelled.
+fn search_under(
+    root: &std::path::Path,
+    query: &str,
+    include_hidden: bool,
+    use_index: bool,
+    max_results: usize,
+    tx: &mpsc::UnboundedSender<Msg>,
+    cancel: &Arc<AtomicBool>,
+) -> Option<Result<usize, String>> {
+    // 1. our name index (milliseconds) when it covers this folder
+    let glob = query.contains(['*', '?']);
+    // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
+    // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
+    let own = crate::search_kinds::expand(query);
+    let mut seen: Option<std::collections::HashSet<String>> = None;
+    let mut found = 0usize;
+    let t_index = std::time::Instant::now();
+    let _ = tx.unbounded_send(Msg::Stage(SearchStage::Index));
+    // No folder (a search started on Home, issue 377): every drive our name index covers, and only that (there is no
+    // folder to ask Windows' search about or to walk).
+    if root.as_os_str().is_empty() {
+        let mut paths = Vec::new();
+        for (drive, state, _, _) in rf_win::indexer::status() {
+            if state == rf_win::indexer::State::Ready
+                && let Some(found) = rf_win::indexer::search(&own, &drive, include_hidden, max_results.saturating_sub(paths.len()))
+            {
+                paths.extend(found);
+            }
+        }
+        let n = send_index_hits(&paths, tx, cancel);
+        log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
+        return Some(Ok(n));
+    }
+    // (Windows Search gave up on: the walk keeps saying so)
+    let mut windows_silent = false;
+    if let Some(paths) = rf_win::indexer::search(&own, root, include_hidden, max_results) {
+        let looked_up = t_index.elapsed();
+        found = send_index_hits(&paths, tx, cancel);
+        log::info!("search: the index answered \"{query}\" in {} with {} hits ({looked_up:?} to find, {:?} with details)", root.display(), found, t_index.elapsed());
+        seen = Some(paths.iter().map(|p| p.to_string_lossy().to_lowercase()).collect());
+    }
+    // 2. Windows Search (names + contents + AQS) where the folder is indexed: with
+    //    our index, only what it adds (matches inside files)
+    // (both asked of Windows' search service, which can hang where it is broken or switched off: issue 67, "it just
+    // says loading": each answer is waited for only so long, then the disk is walked as where nothing is indexed)
+    let indexed = use_index && !glob && {
+        let r = root.to_path_buf();
+        within(Duration::from_secs(3), move || rf_win::wsearch::is_indexed(&r)).unwrap_or_else(|| {
+            log::warn!("search: Windows Search did not say in 3 s whether {} is indexed; walking instead", root.display());
+            false
+        })
+    };
+    if indexed {
+        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Windows));
+        let tx2 = tx.clone();
+        let seen2 = seen.clone();
+        let (root2, query2, cancel2) = (root.to_path_buf(), query.to_string(), cancel.clone());
+        // its own stop, so that a search that gives nothing for long can be left
+        let given_up = Arc::new(AtomicBool::new(false));
+        let given_up2 = given_up.clone();
+        let delivered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let delivered2 = delivered.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new().name("rf-wsearch".into()).spawn(move || {
+            let stop = || cancel2.load(Ordering::Relaxed) || given_up2.load(Ordering::Relaxed);
+            let r = rf_win::wsearch::search(&root2, &query2, max_results, &stop, &mut |hits| {
+                delivered2.fetch_add(hits.len().max(1), Ordering::Relaxed);
+                let mut es = Vec::with_capacity(hits.len());
+                let mut ps = Vec::with_capacity(hits.len());
+                for h in hits {
+                    if !include_hidden && h.entry.is_hidden() {
+                        continue;
+                    }
+                    if seen2.as_ref().is_some_and(|s| s.contains(&h.path.to_string_lossy().to_lowercase())) {
+                        continue;
+                    }
+                    let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
+                    ps.push(parent);
+                    es.push(h.entry);
+                }
+                let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+            });
+            let _ = done_tx.send(r.map(|n| n as usize).map_err(|e| format!("{e:#}")));
+        });
+        let started = std::time::Instant::now();
+        let r = loop {
+            match done_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(r) => break Some(r),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Some(Err("the Windows Search thread ended".into())),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            if delivered.load(Ordering::Relaxed) == 0 && started.elapsed() >= WSEARCH_SILENCE {
+                given_up.store(true, Ordering::Relaxed);
+                let _ = tx.unbounded_send(Msg::Stage(SearchStage::WindowsSilent));
+                windows_silent = true;
+                log::warn!("search: Windows Search gave nothing for \"{query}\" in {} s; walking instead", WSEARCH_SILENCE.as_secs());
+                break None;
+            }
+        };
+        match r {
+            Some(Ok(n)) => {
+                return Some(Ok(n + found));
+            }
+            Some(Err(e)) if seen.is_none() => log::warn!("index search failed, walking instead: {e}"),
+            Some(Err(e)) => log::warn!("Windows Search failed: {e}"),
+            None => {}
+        }
+    }
+    if seen.is_some() {
+        return Some(Ok(found));
+    }
+    // 3. walking the disk
+    if !windows_silent {
+        let _ = tx.unbounded_send(Msg::Stage(SearchStage::Walk));
+    }
+    let q = rf_win::search::SearchQuery { root: root.to_path_buf(), pattern: own, include_hidden, max_results };
+    let tx2 = tx.clone();
+    let r = rf_win::search::search(&q, &|| cancel.load(Ordering::Relaxed), &mut |hits| {
+        let mut es = Vec::with_capacity(hits.len());
+        let mut ps = Vec::with_capacity(hits.len());
+        for h in hits {
+            let parent: Arc<std::path::Path> = h.path.parent().unwrap_or(&h.path).into();
+            ps.push(parent);
+            es.push(h.entry);
+        }
+        let _ = tx2.unbounded_send(Msg::Hits(es, ps));
+    });
+    Some(r.map(|s| s.hits as usize).map_err(|e| e.to_string()))
+}
 
 /// Runs `f` on a thread of its own and waits for its answer at most `limit`; `None` when it did not come in time (the thread is
 /// left to end by itself).
@@ -19450,6 +19508,9 @@ mod library_file_tests {
     #[test]
     fn a_library_file_is_known_by_its_extension() {
         assert!(is_library_file(Path::new(r"C:\Users\x\AppData\Roaming\Microsoft\Windows\Libraries\Documents.library-ms")));
+        // (its folders are searched one by one; one inside another is searched with it, not twice)
+        let folders = |l: &[&str]| l.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(super::separate_folders(folders(&["/m/films/new", "/d", "/m/films", "/d", "/m/films-2"])), folders(&["/d", "/m/films", "/m/films-2"]));
         assert!(is_library_file(Path::new("Pictures.LIBRARY-MS")));
         assert!(!is_library_file(Path::new("Documents.library-ms.txt")));
         assert!(!is_library_file(Path::new("library-ms")));

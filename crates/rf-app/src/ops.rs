@@ -380,7 +380,7 @@ fn file_holders_text(lockers: &[rf_win::lockers::Locker]) -> String {
     out.join(", ")
 }
 
-/// A held file's path as the dialog shows it: relative to the folder being acted on, with backslashes (`logs\latest.log`). With
+/// A held file's path as the dialog shows it: relative to the folder being acted on (`logs\latest.log`). With
 /// several targets at once the target's own name comes first (`Project\logs\latest.log`); a file outside them is shown by name.
 fn blocking_display_path(targets: &[PathBuf], file: &std::path::Path) -> String {
     let file_name = || file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| file.display().to_string());
@@ -388,11 +388,11 @@ fn blocking_display_path(targets: &[PathBuf], file: &std::path::Path) -> String 
         return file_name();
     };
     let rel = file.strip_prefix(root).unwrap_or(file);
-    let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("\\");
+    let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join(std::path::MAIN_SEPARATOR_STR);
     if rel.is_empty() {
         file_name()
     } else if targets.len() > 1 && root.file_name().is_some() {
-        format!("{}\\{rel}", root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+        format!("{}{}{rel}", root.file_name().map(|n| n.to_string_lossy()).unwrap_or_default(), std::path::MAIN_SEPARATOR)
     } else {
         rel
     }
@@ -646,6 +646,9 @@ impl FolderView {
         if paths.first().is_some_and(|p| rf_win::ftp::is_remote(p)) {
             crate::shell_view::copy_ftp(cx, self.ftp_items(&paths), kind == Transfer::Move);
             return;
+        }
+        if kind == Transfer::Move && crate::status_center::has_root(&paths) {
+            return crate::status_center::root_notice(cx);
         }
         let in_archive = self.current_dir().is_some_and(|d| crate::archive_view::is_browsable_path(&d));
         if in_archive {
@@ -1208,6 +1211,10 @@ impl FolderView {
         if paths.is_empty() {
             return;
         }
+        // (before the question: a share in the list of `\\server` was emptied for good after a "yes" to deleting it)
+        if crate::status_center::has_root(&paths) {
+            return crate::status_center::root_notice(cx);
+        }
         if rf_win::ftp::is_remote(&paths[0]) {
             self.delete_on_ftp(paths, window, cx);
             return;
@@ -1246,41 +1253,129 @@ impl FolderView {
         let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
         let permanent = permanent || device || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
         let ask = delete_asks(false, device, permanent, cx.global::<crate::settings::Settings>().confirm_delete, rf_win::recycle_settings::windows_asks_before_recycling);
-        // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
-        if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
-            let listed = paths.clone();
-            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+        let continue_delete = |tc_on: bool, paths: Vec<PathBuf>, permanent: bool, ask: bool, device: bool, window: &mut Window, cx: &mut App| {
+            // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
+            if tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
+                let listed = paths.clone();
+                crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+                return;
+            }
+            if !ask {
+                crate::status_center::delete(cx, paths, permanent);
+                return;
+            }
+            let what = if paths.len() == 1 {
+                format!("\"{}\"", rf_core::history::display_name(&paths[0]))
+            } else {
+                crate::i18n::items(paths.len())
+            };
+            let (title, msg) = if permanent {
+                (t!("Kalıcı olarak silinsin mi?"), format!("{what} {}", t!("geri alınamayacak şekilde silinecek.")))
+            } else {
+                (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
+            };
+            let msg = if device { format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.")) } else { msg };
+            crate::prompt::show(
+                title,
+                Some(msg),
+                None,
+                vec![
+                    crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
+                        crate::status_center::delete(cx, paths.clone(), permanent);
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        };
+        if crate::hyperdownload::has_hdpart_path(&paths) || crate::hyperdownload::daemon_likely_running() {
+            let wh = window.window_handle();
+            let paths_bg = paths.clone();
+            let tc_on = self.tc_on;
+            cx.spawn(async move |_, cx| {
+                let matches = cx
+                    .background_executor()
+                    .spawn(async move { crate::hyperdownload::matching_active_downloads_for_paths(&paths_bg) })
+                    .await;
+                let _ = wh.update(cx, |_, window, cx| {
+                    if matches.is_empty() {
+                        continue_delete(tc_on, paths, permanent, ask, device, window, cx);
+                        return;
+                    }
+                    let all_seeding = matches.iter().all(|(_, _, s)| *s);
+                    let any_seeding = matches.iter().any(|(_, _, s)| *s);
+                    let mut msg = if matches.len() == 1 {
+                        let (_, name, is_seeding) = &matches[0];
+                        match (*is_seeding, permanent) {
+                            (true, true) => t!("\"{name}\" şu anda seed ediliyor. Paylaşımı durdurup dosyayı kalıcı olarak silmek istiyor musunuz?").replace("{name}", name),
+                            (true, false) => t!("\"{name}\" şu anda seed ediliyor. Paylaşımı durdurup dosyayı Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{name}", name),
+                            (false, true) => t!("\"{name}\" şu anda indiriliyor. İndirmeyi durdurup dosyayı kalıcı olarak silmek istiyor musunuz?").replace("{name}", name),
+                            (false, false) => t!("\"{name}\" şu anda indiriliyor. İndirmeyi durdurup dosyayı Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{name}", name),
+                        }
+                    } else {
+                        let n = matches.len().to_string();
+                        match (all_seeding, permanent) {
+                            (true, true) => t!("{n} öğe şu anda seed ediliyor. Paylaşımları durdurup dosyaları kalıcı olarak silmek istiyor musunuz?").replace("{n}", &n),
+                            (true, false) => t!("{n} öğe şu anda seed ediliyor. Paylaşımları durdurup dosyaları Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{n}", &n),
+                            (false, true) => t!("{n} dosya şu anda indiriliyor. İndirmeleri durdurup dosyaları kalıcı olarak silmek istiyor musunuz?").replace("{n}", &n),
+                            (false, false) => t!("{n} dosya şu anda indiriliyor. İndirmeleri durdurup dosyaları Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{n}", &n),
+                        }
+                    };
+                    if paths.len() > matches.len() {
+                        let extra = paths.len() - matches.len();
+                        msg = format!("{msg}\n(+{})", crate::i18n::items(extra));
+                    }
+                    if device {
+                        msg = format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin."));
+                    }
+                    let title = if any_seeding && all_seeding {
+                        t!("Aktif paylaşım durdurulsun mu?")
+                    } else {
+                        t!("Aktif indirme durdurulsun mu?")
+                    };
+                    let btn_label = if permanent {
+                        t!("Durdur ve sil")
+                    } else {
+                        t!("Durdur ve Geri Dönüşüm Kutusu'na taşı")
+                    };
+                    let btn_kind = if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary };
+                    let gids: Vec<String> = matches.into_iter().map(|(g, _, _)| g).collect();
+                    crate::prompt::show(
+                        title,
+                        Some(msg),
+                        None,
+                        vec![
+                            crate::prompt::Button::new(btn_label, btn_kind, move |_, _, cx| {
+                                let gids = gids.clone();
+                                let paths = paths.clone();
+                                cx.spawn(async move |cx| {
+                                    let (left, paused) = cx
+                                        .background_executor()
+                                        .spawn(async move { crate::hyperdownload::stop_for_delete(gids, paths, permanent) })
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        crate::hyperdownload::remove_once_gone(paused, left.clone(), cx);
+                                        if !left.is_empty() {
+                                            crate::status_center::delete(cx, left, permanent);
+                                        }
+                                    });
+                                })
+                                .detach();
+                                Ok(())
+                            }),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .detach();
             return;
         }
-        if !ask {
-            crate::status_center::delete(cx, paths, permanent);
-            return;
-        }
-        let what = if paths.len() == 1 {
-            format!("\"{}\"", rf_core::history::display_name(&paths[0]))
-        } else {
-            crate::i18n::items(paths.len())
-        };
-        let (title, msg) = if permanent {
-            (t!("Kalıcı olarak silinsin mi?"), format!("{what} {}", t!("geri alınamayacak şekilde silinecek.")))
-        } else {
-            (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
-        };
-        let msg = if device { format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.")) } else { msg };
-        crate::prompt::show(
-            title,
-            Some(msg),
-            None,
-            vec![
-                crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
-                    Ok(())
-                }),
-                crate::prompt::Button::cancel(),
-            ],
-            window,
-            cx,
-        );
+        continue_delete(self.tc_on, paths, permanent, ask, device, window, cx);
     }
 
     pub fn create_new(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1504,13 +1599,14 @@ impl FolderView {
             vec![
                 crate::prompt::Button::new(t!("Düzleştir"), crate::prompt::Kind::Primary, move |_, _, cx| {
                     let dir = dir.clone();
-                    crate::status_center::start(cx, format!("{} {name}", t!("Düzleştiriliyor:")), move |t| {
+                    crate::undo::start_rename(cx, format!("{} {name}", t!("Düzleştiriliyor:")), move |t| {
                         let mut rec = Flattened::default();
-                        let r = flatten(&dir, &t, &mut rec);
+                        let r = flatten(&dir, t, &mut rec);
+                        let moves = rec.moves.clone();
                         if !rec.moves.is_empty() || !rec.removed.is_empty() {
                             crate::undo::push(crate::undo::UndoOp::Flattened { dir: dir.clone(), rec });
                         }
-                        r
+                        (moves, r)
                     });
                     Ok(())
                 }),
@@ -1768,14 +1864,15 @@ impl FolderView {
             None
         };
         let item = |id: u32, label: &str| ExtraItem { id, label: label.to_string(), enabled: true };
+        let shares = self.lists_shares();
         let extra: Vec<ExtraItem> = if background {
             vec![
                 // (Explorer's own Refresh row is its view's, not the folder's: the shell's menu for a folder's background comes
                 // without it, so with "Always the classic Windows menu" on there was no Refresh in any folder, issue 3696)
                 item(MENU_REFRESH, t!("Yenile\tCtrl+R")),
-                item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")),
-                item(MENU_NEW_TEXT, t!("Yeni metin belgesi")),
-                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: cloud_clipboard() || rf_win::clipboard::can_paste() },
+                ExtraItem { enabled: !shares, ..item(MENU_NEW_FOLDER, t!("Yeni klasör\tCtrl+Shift+N")) },
+                ExtraItem { enabled: !shares, ..item(MENU_NEW_TEXT, t!("Yeni metin belgesi")) },
+                ExtraItem { id: MENU_PASTE, label: t!("Yapıştır\tCtrl+V").into(), enabled: !shares && (cloud_clipboard() || rf_win::clipboard::can_paste()) },
                 item(MENU_TERMINAL, crate::ctx_menu::terminal_labels().0),
                 item(MENU_TERMINAL_ADMIN, crate::ctx_menu::terminal_labels().1),
                 item(MENU_COPY_PATH, t!("Yolu kopyala")),
@@ -2573,6 +2670,15 @@ mod tests {
         assert_eq!(rows[2], ("PID 5".to_string(), "PID 5".to_string()));
     }
 
+    #[test]
+    #[cfg(unix)]
+    fn a_held_file_is_shown_with_the_slashes_of_linux() {
+        let root = PathBuf::from("/home/me/Project");
+        let file = root.join("logs/latest.log");
+        assert_eq!(super::blocking_display_path(std::slice::from_ref(&root), &file), "logs/latest.log");
+        assert_eq!(super::blocking_display_path(&[root, "/home/me/Other".into()], &file), "Project/logs/latest.log");
+    }
+
     /// Discussion 3029: a held file is shown relative to the folder being deleted, with its own name when several items are acted
     /// on at once, and a file outside them is shown by its name.
     #[test]
@@ -2609,9 +2715,9 @@ mod tests {
         let (heading, rows) = rich.list.expect("a list");
         assert_eq!(heading.as_ref(), crate::t!("Kullanımdaki dosyalar ve programlar"));
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].1.as_ref(), r"logs\latest.log");
+        assert_eq!(rows[0].1.as_ref(), r"logs\latest.log".replace('\\', std::path::MAIN_SEPARATOR_STR));
         assert_eq!(rows[0].2.as_ref(), "java.exe (PID 14280), java.exe (PID 14281)");
-        assert_eq!(rows[1].1.as_ref(), r"docs\notes.docx");
+        assert_eq!(rows[1].1.as_ref(), r"docs\notes.docx".replace('\\', std::path::MAIN_SEPARATOR_STR));
         assert_eq!(rows[1].2.as_ref(), "Microsoft Word (PID 8932)");
         assert_eq!(rows[2].1.as_ref(), "explorer.exe");
         assert_eq!(rows[2].2.as_ref(), "PID 77");

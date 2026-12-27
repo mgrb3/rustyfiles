@@ -54,6 +54,7 @@ mod addon_look;
 mod addons;
 mod addons_page;
 mod hyperdownload;
+mod hd_categories;
 #[cfg(windows)]
 mod hyperdrive;
 mod hd_history;
@@ -817,6 +818,16 @@ fn open_main_window_in_front_with_start(
     cx: &mut App,
 ) -> Option<rf_win::switcher::activate::Outcome> {
     let (handle, ws) = open_main_window_handle(start, None, bounds, cx)?;
+    if cfg!(target_os = "linux") {
+        // Linux has no Win32 HWND (hwnd_of is 0): returning None here made the second launch's hand-over
+        // answer "no" even though this window had just opened. The sender then retried and started its
+        // own instance, opening several windows. Raise this window with GPUI instead and report success.
+        let _ = handle.update(cx, |_, window, _| {
+            window.activate_window();
+            window.on_next_frame(move |window, cx| ws.update(cx, |ws, cx| ws.focus_active(window, cx)));
+        });
+        return Some(rf_win::switcher::activate::Outcome::Gone);
+    }
     let hwnd = handle.update(cx, |_, window, _| look::window::hwnd_of(window)).ok().filter(|h| *h != 0)?;
     let outcome = rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd);
     let _ = handle.update(cx, |_, window, _| {
@@ -948,7 +959,7 @@ mod main_window_min_size_tests {
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
     // (an app or file the quick search is still starting counts as running work)
-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
+    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching() + hyperdownload::starting();
     if running(cx) == 0 {
         save_and_quit(cx);
         return;
@@ -956,7 +967,11 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
         let done = cx.update(|cx| {
-            if workspace::any_main_window(cx) {
+            if workspace::any_main_window(cx)
+                || downloads_view::window_open(cx)
+                || torrent_choice::window_open(cx)
+                || hyperdownload::standalone_window_open()
+            {
                 return Some(false);
             }
             (running(cx) == 0).then_some(true)
@@ -1513,6 +1528,8 @@ fn run_ui(interface: rf_ui::Interface, launch: impl FnOnce(&mut App) + 'static) 
 }
 
 pub fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    rf_win::memory::configure_heap();
     // (a Dock started in a process group of its own passed "Ctrl+C off" on to every cmd it opened, issue 3318)
     #[cfg(windows)]
     rf_win::shell_switch::allow_ctrl_c();
@@ -1701,6 +1718,14 @@ pub fn main() {
     let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
+    // `--hd-open=<path-or-magnet>`: started by HyperDownload launcher when folder prompting is on
+    let hd_open = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-open=").map(str::to_string));
+    // Optional originating page URL passed via `--hd-ref=<url>` for magnet/torrent category matching.
+    let hd_ref = std::env::args().skip(1).find_map(|a| a.strip_prefix("--hd-ref=").map(str::to_string));
+    let hd_open_payload = hd_open.as_deref().map(|target| match hd_ref.as_deref().filter(|r| !r.is_empty() && !r.chars().any(char::is_control)) {
+        Some(r) => format!("{target}\t{r}"),
+        None => target.to_string(),
+    });
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
     // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
     let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
@@ -1729,7 +1754,7 @@ pub fn main() {
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
     let downloads_window = arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
-    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none());
+    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none() && hd_open.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
     let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
@@ -1967,6 +1992,7 @@ pub fn main() {
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
+        _ if hd_open_payload.is_some() => format!("{}{}", hyperdownload::OPEN_PREFIX, hd_open_payload.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
         _ if win_e => workspace::WIN_E_ARG.to_string(),
@@ -2074,10 +2100,6 @@ pub fn main() {
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, rf_win::handover::Ack)>();
     // (this process is the first: its own extra folders open as tabs once the window is there, like second launches do)
-    // (this process is the first one and was started for a browser download: it is shown once the window is there)
-    if let Some(gid) = &hd_follow {
-        let _ = ipc_tx.unbounded_send(format!("{}{gid}", hyperdownload::FOLLOW_PREFIX));
-    }
     if !more_folders.checks.is_empty() {
         let tx = ipc_tx.clone();
         let _ = std::thread::Builder::new().name("rf-more-folders".into()).spawn(move || {
@@ -2249,6 +2271,16 @@ pub fn main() {
                 start_mark("started in the background");
                 fast_start::remember(cx);
             }
+            // started by hyperdownload for a download (this process is the first one): only what it has to ask is shown, no folder window
+            None if hd_follow.is_some() || hd_open_payload.is_some() => {
+                let follow = hd_follow.as_ref().map(|gid| format!("{}{gid}", hyperdownload::FOLLOW_PREFIX));
+                let open = hd_open_payload.as_ref().map(|target| format!("{}{target}", hyperdownload::OPEN_PREFIX));
+                for message in follow.into_iter().chain(open) {
+                    let _ = ipc_tx.unbounded_send(message);
+                }
+                start_mark("started for a download");
+                fast_start::remember(cx);
+            }
             None => {
                 installer::count_start(cx);
                 donate::refresh();
@@ -2324,6 +2356,8 @@ pub fn main() {
                 // (the windowed add-ons in Start, where a search finds them; installs from before had none)
                 addons::sync_start_entries();
             });
+            // If HyperDownload has unfinished resumable downloads on disk, start it so active ones resume and paused ones appear.
+            hyperdownload::resume_on_startup(cx);
         }
         // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
         if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !elevated_one_shot {

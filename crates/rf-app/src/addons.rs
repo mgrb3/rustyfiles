@@ -620,7 +620,7 @@ fn unpack_extension(dir: &Path, file: &FileRef, cancelled: &dyn Fn() -> bool) ->
     }
     let staging = dir.join(".extension.tmp");
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
+    let unpacked = rf_archive::extract_with(&zip, &staging, &unpack_limit(), &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);
@@ -853,6 +853,11 @@ pub fn keep_stats(stats: &std::collections::HashMap<String, Stats>) {
 /// The file of [`kept_stats`] in the add-ons' folder.
 const STATS: &str = "stats.json";
 
+/// The most an add-on's archive may unpack to: its catalogue entry names the size of the download only.
+fn unpack_limit() -> rf_archive::Options {
+    rf_archive::Options { max_bytes: Some(1 << 30), ..Default::default() }
+}
+
 /// Where a download is written: the file, the hash of what is in it and how much that is.
 struct Sink<'a> {
     out: std::fs::File,
@@ -1036,7 +1041,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     }
     let staging = dir.join(format!(".{}.tmp", info.version));
     let _ = std::fs::remove_dir_all(&staging);
-    let unpacked = rf_archive::extract(&zip, &staging, &mut |_| {}, cancelled);
+    let unpacked = rf_archive::extract_with(&zip, &staging, &unpack_limit(), &mut |_| {}, cancelled);
     let _ = std::fs::remove_file(&zip);
     if let Err(e) = unpacked {
         let _ = std::fs::remove_dir_all(&staging);

@@ -111,7 +111,29 @@ pub struct DialogView {
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
     surface: Popup,
+    /// Optional callback fired at most once when the dialog is dismissed (Esc, `close()`, or replaced) without pressing a button.
+    dismiss: DismissHandle,
     _sub: Option<Subscription>,
+}
+
+/// Shared across `DialogView` and `Host` so `close()` / replacement never needs `Entity::update` (re-entrancy safe).
+#[derive(Clone, Default)]
+struct DismissHandle {
+    answered: Rc<Cell<bool>>,
+    run: Rc<std::cell::RefCell<Option<Rc<dyn Fn(&mut App)>>>>,
+}
+
+impl DismissHandle {
+    fn new(on_dismiss: Option<Rc<dyn Fn(&mut App)>>) -> Self {
+        Self { answered: Rc::new(Cell::new(false)), run: Rc::new(std::cell::RefCell::new(on_dismiss)) }
+    }
+    fn mark_answered(&self) {
+        self.answered.set(true);
+        self.run.borrow_mut().take();
+    }
+    fn take_if_unanswered(&self) -> Option<Rc<dyn Fn(&mut App)>> {
+        if self.answered.replace(true) { None } else { self.run.borrow_mut().take() }
+    }
 }
 
 /// A dialog laid out around a big symbol, as Windows' own "File In Use" is: the symbol on the left; on the right the title, the item
@@ -124,8 +146,8 @@ pub struct Rich {
     pub list: Option<(SharedString, Vec<(IconName, SharedString, SharedString)>)>,
 }
 
-/// The dialog on show: the window it belongs to, the dialog, the focus to give back, and its own window when it has one.
-struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>)>);
+/// The dialog on show: the window it belongs to, the dialog, the focus to give back, its own window when it has one, and its dismiss hook.
+struct Host(Option<(AnyWindowHandle, Entity<DialogView>, Option<FocusHandle>, Option<AnyWindowHandle>, DismissHandle)>);
 impl Global for Host {}
 
 /// Shows a dialog. `input = Some(initial)` adds a text box (Enter = first Primary button).
@@ -173,7 +195,24 @@ pub fn show_with_checks(
     window: &mut Window,
     cx: &mut App,
 ) {
-    show_inner(title, message, None, false, false, choices, checks, buttons, None, side, None, None, window, cx)
+    show_inner_dismiss(title, message, None, false, false, choices, checks, buttons, None, side, None, None, None, window, cx)
+}
+
+/// Like [`show_with_checks`], with an `on_dismiss` callback invoked if the dialog is closed via Escape or replaced without
+/// pressing a button that succeeded.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_checks_and_dismiss(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    choices: Vec<Choice>,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    side: Option<SideButton>,
+    on_dismiss: impl Fn(&mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show_inner_dismiss(title, message, None, false, false, choices, checks, buttons, None, side, None, None, Some(Rc::new(on_dismiss)), window, cx)
 }
 
 /// A dialog whose controls under the message are a view of the caller's ([`Body`]); its buttons read what they need from it.
@@ -293,9 +332,36 @@ fn show_inner(
     window: &mut Window,
     cx: &mut App,
 ) {
+    show_inner_dismiss(title, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default, None, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_inner_dismiss(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    input: Option<(String, String)>,
+    masked: bool,
+    multiline: bool,
+    choices: Vec<Choice>,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    rich: Option<Rich>,
+    side: Option<SideButton>,
+    body: Option<MakeBody>,
+    default: Option<usize>,
+    on_dismiss: Option<Rc<dyn Fn(&mut App)>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    // If another dialog is currently open and unanswered, notify its dismiss handler before replacing it.
+    let prev_dismiss = cx.try_global::<Host>().and_then(|h| h.0.as_ref()).and_then(|(_, _, _, _, d)| d.take_if_unanswered());
+    if let Some(run) = prev_dismiss {
+        cx.defer(move |cx| run(cx));
+    }
     crate::hover_tip::dismiss(cx);
     let restore = window.focused(cx);
-    let parts = Parts { title: title.into(), message, input, masked, multiline, choices, checks, buttons, rich, side, body, default };
+    let dismiss = DismissHandle::new(on_dismiss);
+    let parts = Parts { title: title.into(), message, input, masked, multiline, choices, checks, buttons, rich, side, body, default, dismiss: dismiss.clone() };
     // on HyperGlass the dialog is a window of its own on the same glass: a dialog drawn inside the window can
     // only be a plain card over it. The same when the window could not hold a card above other programs' windows:
     // the desktop's cover window is below every one of them, so a delete asked there would sink under whatever
@@ -311,7 +377,7 @@ fn show_inner(
     let view = make_view(parts, None, window, cx);
     snap_pointer(&view, window, cx);
     focus_view(&view, window, cx);
-    cx.set_global(Host(Some((window.window_handle(), view, restore, None))));
+    cx.set_global(Host(Some((window.window_handle(), view, restore, None, dismiss))));
     window.refresh();
 }
 
@@ -368,6 +434,7 @@ struct Parts {
     side: Option<SideButton>,
     body: Option<MakeBody>,
     default: Option<usize>,
+    dismiss: DismissHandle,
 }
 
 /// The dialog as a window of its own over `window` (its owner: it stays above it and minimizes with it), centred on it but never past
@@ -377,7 +444,14 @@ struct Parts {
 /// (the desktop's cover window, or a window that is itself always-on-top, issue 1026).
 fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, topmost: bool, window: &mut Window, cx: &mut App) {
     let owner = window.window_handle();
-    let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
+    let dismiss = parts.dismiss.clone();
+    let width = if parts.rich.is_some() {
+        RICH_W
+    } else if parts.buttons.len() >= 3 || parts.buttons.iter().map(|b| b.label.chars().count()).sum::<usize>() > 30 {
+        520.
+    } else {
+        PLAIN_W
+    };
     let height = 220.;
     let origin = origin_in_sight(width, height, window, cx);
     let dark = Palette::for_window(window).dark;
@@ -424,7 +498,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
     let view = made.borrow_mut().take();
     match (opened, view) {
         (Ok(handle), Some(view)) => {
-            cx.set_global(Host(Some((owner, view, restore, Some(handle.into())))));
+            cx.set_global(Host(Some((owner, view, restore, Some(handle.into()), dismiss))));
             window.refresh();
         }
         (r, _) => {
@@ -473,7 +547,7 @@ const PLAIN_W: f32 = 440.;
 const RICH_W: f32 = 520.;
 
 fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, cx: &mut App) -> Entity<DialogView> {
-    let Parts { title, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default } = parts;
+    let Parts { title, message, input, masked, multiline, choices, checks, buttons, rich, side, body, default, dismiss } = parts;
     cx.new(|cx| {
         let me: WeakEntity<DialogView> = cx.weak_entity();
         let body = body.map(|make| {
@@ -550,6 +624,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             glass: None,
             _glass_watch: None,
             surface: Popup::Card,
+            dismiss,
             _sub: sub,
         }
     })
@@ -566,7 +641,7 @@ fn window_hwnd(window: &Window) -> Option<isize> {
 /// What `window` paints over itself for the dialog on show: the dialog, or, when the dialog is a window of its own, a dim veil
 /// that takes the clicks (a click on it brings the dialog forward).
 pub fn current(window: &Window, cx: &App) -> Option<AnyElement> {
-    let (handle, view, _, popup) = cx.try_global::<Host>()?.0.as_ref()?;
+    let (handle, view, _, popup, _) = cx.try_global::<Host>()?.0.as_ref()?;
     if *handle != window.window_handle() {
         return None;
     }
@@ -598,8 +673,9 @@ pub(crate) fn active_id(cx: &App) -> Option<EntityId> {
 }
 
 pub fn close(window: &mut Window, cx: &mut App) {
-    let Some(Some((owner, _, restore, popup))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
+    let Some(Some((owner, _, restore, popup, dismiss))) = cx.try_global::<Host>().map(|h| h.0.clone()) else { return };
     cx.set_global(Host(None));
+    let dismiss = dismiss.take_if_unanswered();
     let here = window.window_handle();
     if let Some(popup) = popup {
         if popup == here {
@@ -621,6 +697,9 @@ pub fn close(window: &mut Window, cx: &mut App) {
             w.activate_window();
             give_back(w, cx)
         });
+    }
+    if let Some(run) = dismiss {
+        cx.defer(move |cx| run(cx));
     }
 }
 
@@ -681,7 +760,10 @@ impl DialogView {
             None => run(value, window, cx),
         };
         match r {
-            Ok(()) => self.put_away(window, cx),
+            Ok(()) => {
+                self.dismiss.mark_answered();
+                self.put_away(window, cx);
+            }
             Err(e) => {
                 self.error = (!e.is_empty()).then(|| e.into());
                 cx.notify();
@@ -786,6 +868,8 @@ impl Render for DialogView {
                     .min_w(px(96.))
                     .h(px(32.))
                     .px_4()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -897,7 +981,13 @@ impl Render for DialogView {
             .child(
                 v_flex()
                     .relative()
-                    .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
+                    .w(px(if self.rich.is_some() {
+                        RICH_W
+                    } else if self.buttons.len() >= 3 || self.buttons.iter().map(|b| b.label.chars().count()).sum::<usize>() > 30 {
+                        520.
+                    } else {
+                        PLAIN_W
+                    }))
                     // in a small window the body scrolls and the buttons stay in sight
                     .when(held, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
                     // a window of its own is no taller than the screen's free area: there too the body scrolls

@@ -172,7 +172,7 @@ fn takes_files(exec: &str) -> bool {
 }
 
 /// The language names are shown in: the first of the variables that says one (an empty one is as good as not set).
-fn language(var: impl Fn(&str) -> Option<String>) -> String {
+pub(crate) fn language(var: impl Fn(&str) -> Option<String>) -> String {
     ["LC_ALL", "LC_MESSAGES", "LANG"].iter().filter_map(|k| var(k)).find(|v| !v.is_empty()).unwrap_or_default()
 }
 
@@ -229,7 +229,7 @@ pub fn invoke(ext: &str, id: &str, items: &[PathBuf]) -> anyhow::Result<()> {
         .find(|e| e.id == id)
         .or_else(|| all_apps(&dirs).into_iter().find(|e| e.id == id))
         .ok_or_else(|| anyhow::anyhow!("no program {id:?} for {ext}"))?;
-    let dir = items.first().and_then(|p| p.parent()).map(Path::to_path_buf);
+    let dir = items.first().and_then(|p| entry.start_in(p));
     for argv in command_lines(&entry, items) {
         let argv = if entry.terminal { crate::shell::in_terminal(argv)? } else { argv };
         let (program, args) = argv.split_first().ok_or_else(|| anyhow::anyhow!("{}: empty Exec line", entry.id))?;
@@ -258,6 +258,11 @@ pub fn open_in_text_editor(items: &[PathBuf]) -> anyhow::Result<()> {
 
 fn text_editor_in(dirs: &Dirs) -> Option<Entry> {
     apps_for(".txt", dirs).into_iter().next()
+}
+
+/// A list of folders from the environment, or `default` when it is not set **or empty**: the XDG spec takes both as the same.
+pub(crate) fn xdg_list(name: &str, default: &str) -> String {
+    std::env::var(name).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.into())
 }
 
 /// Where the desktop keeps its settings and data (XDG Base Directory), most important first.
@@ -295,6 +300,15 @@ pub(crate) struct Entry {
     pub no_display: bool,
     /// `Terminal=true`: a program that runs in a terminal (vim)
     pub terminal: bool,
+    /// `Path=`: the folder it is started in, when the entry names one
+    pub folder: String,
+}
+
+impl Entry {
+    /// Where the program is started: its own folder when it names one that is there (Wine's programs do), else the one of its file.
+    fn start_in(&self, file: &Path) -> Option<PathBuf> {
+        Some(PathBuf::from(&self.folder)).filter(|d| d.is_dir()).or_else(|| file.parent().map(Path::to_path_buf))
+    }
 }
 
 /// The programs for `ext`, in the order they are offered.
@@ -313,11 +327,11 @@ pub(crate) fn apps_for(ext: &str, dirs: &Dirs) -> Vec<Entry> {
 pub(crate) fn open_as(mime: &str, path: &Path) -> bool {
     let dirs = Dirs::from_env();
     let Some(entry) = apps_for_mime(mime, &dirs).into_iter().next() else { return false };
-    let dir = path.parent();
+    let dir = entry.start_in(path);
     command_lines(&entry, std::slice::from_ref(&path.to_path_buf()))
         .into_iter()
         .map(|argv| if entry.terminal { crate::shell::in_terminal(argv).unwrap_or_default() } else { argv })
-        .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir).is_ok()))
+        .all(|argv| argv.split_first().is_some_and(|(program, args)| crate::shell::spawn_detached(Path::new(program), args, dir.as_deref()).is_ok()))
 }
 
 fn apps_for_mime(mime: &str, dirs: &Dirs) -> Vec<Entry> {
@@ -487,17 +501,24 @@ fn cached_ids(mime: &str, data: &[PathBuf]) -> Vec<String> {
 fn find_entry(id: &str, data: &[PathBuf], lang: &str) -> Option<Entry> {
     for d in data {
         let apps = d.join("applications");
-        let mut candidates = vec![apps.join(id)];
-        if id.contains('-') {
-            candidates.push(apps.join(id.replacen('-', "/", 1)));
-        }
-        for p in candidates {
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                return parse_entry(id, &p, &text, lang);
-            }
+        if let Some(p) = entry_file(&apps, id)
+            && let Ok(text) = std::fs::read_to_string(&p)
+        {
+            return parse_entry(id, &p, &text, lang);
         }
     }
     None
+}
+
+/// The file of the id `id` below `apps`: a "-" in it may stand for a folder, at any depth (`wine-Programs-My-App.desktop` is
+/// `wine/Programs/My-App.desktop`).
+fn entry_file(apps: &Path, id: &str) -> Option<PathBuf> {
+    Some(apps.join(id)).filter(|p| p.is_file()).or_else(|| {
+        id.match_indices('-').find_map(|(i, _)| {
+            let folder = apps.join(id.get(..i).filter(|f| !f.is_empty())?);
+            if folder.is_dir() { entry_file(&folder, &id[i + 1..]) } else { None }
+        })
+    })
 }
 
 /// The `[Desktop Entry]` group of a `.desktop` file; `None` for one that is hidden, not an application, has no
@@ -527,14 +548,17 @@ pub(crate) fn parse_entry(id: &str, path: &Path, text: &str, lang: &str) -> Opti
     {
         return None;
     }
-    // "ru_RU.UTF-8" → Name[ru_RU], then Name[ru], then Name
+    let name = name_keys(lang).iter().find_map(|k| keys.get(k).filter(|v| !v.is_empty()).cloned())?;
+    Some(Entry { id: id.to_string(), path: path.to_path_buf(), name, exec, icon: keys.get("Icon").cloned().unwrap_or_default(), no_display: yes("NoDisplay"), terminal: yes("Terminal"), folder: keys.get("Path").cloned().unwrap_or_default() })
+}
+
+/// The keys a program's name is looked for in, best first: "ru_RU.UTF-8" → Name[ru_RU], then Name[ru], then Name.
+pub(crate) fn name_keys(lang: &str) -> Vec<String> {
     let code = lang.split(['.', '@']).next().unwrap_or("");
     let short = code.split('_').next().unwrap_or("");
-    let name = [format!("Name[{code}]"), format!("Name[{short}]"), "Name".to_string()]
-        .iter()
-        .filter(|k| k.as_str() != "Name[]")
-        .find_map(|k| keys.get(k).filter(|v| !v.is_empty()).cloned())?;
-    Some(Entry { id: id.to_string(), path: path.to_path_buf(), name, exec, icon: keys.get("Icon").cloned().unwrap_or_default(), no_display: yes("NoDisplay"), terminal: yes("Terminal") })
+    let mut keys: Vec<String> = [code, short].iter().filter(|c| !c.is_empty()).map(|c| format!("Name[{c}]")).collect();
+    keys.push("Name".to_string());
+    keys
 }
 
 /// The command lines that open `items` with `entry`: one when its `Exec` takes a list (`%F`, `%U`), else one per item.
@@ -598,26 +622,29 @@ pub(crate) fn command_lines(entry: &Entry, items: &[PathBuf]) -> Vec<Vec<String>
     }
 }
 
-/// An `Exec` value split into words: double quotes hold a word together, and inside them `\"`, `` \` ``, `\$`
-/// and `\\` stand for the character.
+/// An `Exec` value split into words, read as GLib does: first the escapes every value of a desktop file can have (`\\` is a
+/// backslash), then those of the command. Quotes hold a word together, and a backslash makes the character after it part of the word,
+/// in double quotes only `"`, `` ` ``, `$` and a backslash. Wine writes the space of a Windows path so: `Start\\ Menu`.
 pub(crate) fn split_exec(exec: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut quoted = false;
+    let mut quote: Option<char> = None;
     let mut any = false;
-    let mut chars = exec.chars();
+    let exec = unescaped(exec);
+    let mut chars = exec.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '"' => {
-                quoted = !quoted;
+            c if quote == Some(c) => quote = None,
+            '"' | '\'' if quote.is_none() => {
+                quote = Some(c);
                 any = true;
             }
-            '\\' if quoted => {
+            '\\' if quote.is_none() || (quote == Some('"') && chars.peek().is_some_and(|n| matches!(n, '"' | '`' | '$' | '\\'))) => {
                 if let Some(n) = chars.next() {
                     cur.push(n);
                 }
             }
-            c if c.is_whitespace() && !quoted => {
+            c if c.is_whitespace() && quote.is_none() => {
                 if any || !cur.is_empty() {
                     out.push(std::mem::take(&mut cur));
                     any = false;
@@ -628,6 +655,31 @@ pub(crate) fn split_exec(exec: &str) -> Vec<String> {
     }
     if any || !cur.is_empty() {
         out.push(cur);
+    }
+    out
+}
+
+/// A string value of a desktop file with its escapes resolved: `\s`, `\n`, `\t`, `\r` and `\\`. Another one stays as it is written.
+fn unescaped(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        let real = if c != '\\' {
+            None
+        } else {
+            match chars.peek() {
+                Some('\\') => Some('\\'),
+                Some('s') => Some(' '),
+                Some('n') => Some('\n'),
+                Some('t') => Some('\t'),
+                Some('r') => Some('\r'),
+                _ => None,
+            }
+        };
+        out.push(real.unwrap_or(c));
+        if real.is_some() {
+            chars.next();
+        }
     }
     out
 }
@@ -669,11 +721,28 @@ mod tests {
     }
 
     fn entry(exec: &str) -> Entry {
-        Entry { id: "t.desktop".into(), path: "/usr/share/applications/t.desktop".into(), name: "Tool".into(), exec: exec.into(), icon: "tool".into(), no_display: false, terminal: false }
+        Entry { id: "t.desktop".into(), path: "/usr/share/applications/t.desktop".into(), name: "Tool".into(), exec: exec.into(), icon: "tool".into(), no_display: false, terminal: false, folder: String::new() }
     }
 
     fn files(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_program_in_a_folder_inside_a_folder_is_found_by_its_id() {
+        let root = scratch("nested");
+        let apps = root.join("applications");
+        for (file, name) in [("wine/Programs/My-App.desktop", "Deep"), ("my-kit/tool.desktop", "Dashed"), ("a-b.desktop", "Plain")] {
+            std::fs::create_dir_all(apps.join(file).parent().unwrap()).unwrap();
+            std::fs::write(apps.join(file), format!("[Desktop Entry]\nType=Application\nName={name}\nExec=x %f\n")).unwrap();
+        }
+        let data = [root.clone()];
+        let name = |id: &str| find_entry(id, &data, "").map(|e| e.name);
+        assert_eq!(name("wine-Programs-My-App.desktop").as_deref(), Some("Deep"));
+        assert_eq!(name("my-kit-tool.desktop").as_deref(), Some("Dashed"));
+        assert_eq!(name("a-b.desktop").as_deref(), Some("Plain"));
+        assert_eq!(name("wine-Programs-Other.desktop"), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -784,6 +853,15 @@ mod tests {
         assert_eq!(with_default("", "image/png", "v.desktop"), "[Default Applications]\nimage/png=v.desktop;\n\n[Added Associations]\nimage/png=v.desktop;\n");
     }
 
+    /// Wine's entries: the backslashes of the path twice over, and one before each space of it.
+    #[test]
+    fn the_path_of_a_wine_program_is_one_word() {
+        let exec = r#"env WINEPREFIX="/home/u/.wine" wine C:\\\\ProgramData\\\\Start\\ Menu\\\\Notepad++.lnk"#;
+        assert_eq!(split_exec(exec), ["env", "WINEPREFIX=/home/u/.wine", "wine", r"C:\ProgramData\Start Menu\Notepad++.lnk"]);
+        assert_eq!(split_exec(r#"sh -c "echo \\$HOME \\"a\\" 'b'" 'x "y" z'"#), ["sh", "-c", r#"echo $HOME "a" 'b'"#, r#"x "y" z"#]);
+        assert_eq!(split_exec(r#"a "" b"#), ["a", "", "b"]);
+    }
+
     #[test]
     fn an_empty_language_variable_is_passed_over() {
         let of = |vars: &[(&str, &str)]| language(|k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string()));
@@ -875,6 +953,20 @@ mod tests {
         assert!(all.iter().any(|e| e.id == "sub-viewer.desktop"), "a program in a subfolder has the folder in its id");
         let names: Vec<String> = others(&["Editor".to_string()], all).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["paint", "Viewer"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_program_starts_in_the_folder_its_entry_names() {
+        let root = scratch("folder");
+        let (own, file) = (root.join("game"), root.join("files/map.bsp"));
+        std::fs::create_dir_all(&own).unwrap();
+        let text = |folder: &Path| format!("[Desktop Entry]\nType=Application\nName=Game\nExec=game %f\nPath={}\n", folder.display());
+        let start = |text: &str| parse_entry("game.desktop", Path::new("game.desktop"), text, "").unwrap().start_in(&file);
+        assert_eq!(start(&text(&own)), Some(own.clone()));
+        // a folder that is gone, or none: the file's own, as before
+        assert_eq!(start(&text(&root.join("gone"))), Some(root.join("files")));
+        assert_eq!(start("[Desktop Entry]\nType=Application\nName=Game\nExec=game %f\n"), Some(root.join("files")));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -86,6 +86,9 @@ pub struct OpState {
     open_dest: Option<std::path::PathBuf>,
     /// What the undo stack's top must hold for this operation to be undone from its card: a path it made.
     undo_mark: Option<Arc<std::sync::Mutex<Option<std::path::PathBuf>>>>,
+    /// Optional confirmation hook run instead of immediately cancelling when the user clicks `×` on a running card.
+    /// Receives the preferred main browser window (never the `ScPopup` flyout window), or `None` when headless.
+    on_cancel: Option<std::rc::Rc<dyn Fn(Option<AnyWindowHandle>, &mut App)>>,
 }
 
 /// A question from the copy engine. The strip, card, or dialog can answer it.
@@ -134,6 +137,7 @@ impl OpState {
             paste_window: None,
             open_dest: None,
             undo_mark: None,
+            on_cancel: None,
         }
     }
 
@@ -284,11 +288,13 @@ impl Ops {
         if hours > 0 {
             let keep_for = Duration::from_secs(u64::from(hours) * 3600);
             self.ops.retain(|o| o.phase == OpPhase::Running || o.ended.is_none_or(|t| t.elapsed() < keep_for));
+            self.expanded.retain(|id| self.ops.iter().any(|o| o.id == *id));
         }
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
         self.ops.retain(|o| o.phase == OpPhase::Running);
+        self.expanded.retain(|id| self.ops.iter().any(|o| o.id == *id));
         self.unseen_failure = false;
         cx.notify();
     }
@@ -434,6 +440,7 @@ impl Ops {
     fn cancelled(&mut self, id: u64) -> Option<std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>> {
         let op = self.ops.iter_mut().find(|o| o.id == id)?;
         op.cancel.store(true, Ordering::Relaxed);
+        op.on_cancel = None;
         let q = op.question.take()?;
         let reply = q.reply.borrow_mut().take()?;
         let _ = reply.send(None);
@@ -1017,18 +1024,92 @@ pub fn set_live_action(cx: &mut App, id: u64, action: ResultAction) {
     });
 }
 
+/// Syncs a running operation's paused state from an external controller (such as HyperDownload).
+pub fn set_paused(cx: &mut App, id: u64, want: bool) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id && o.phase == OpPhase::Running) {
+            if op.paused.load(Ordering::Relaxed) != want {
+                op.paused.store(want, Ordering::Relaxed);
+                if want {
+                    op.stats.pause();
+                } else {
+                    let t = op.secs();
+                    op.stats.resume(t);
+                }
+                cx.notify();
+            }
+        }
+    });
+}
+
+/// Registers a custom cancel handler invoked when the user clicks `×` on a running Status Center card,
+/// bottom strip, or floating card (used by HyperDownload to show delete/stop confirmation on the main window).
+pub fn set_on_cancel(cx: &mut App, id: u64, f: impl Fn(Option<AnyWindowHandle>, &mut App) + 'static) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let cb: std::rc::Rc<dyn Fn(Option<AnyWindowHandle>, &mut App)> = std::rc::Rc::new(f);
+    entity.update(cx, |ops, _| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id && o.phase == OpPhase::Running) {
+            op.on_cancel = Some(cb);
+        }
+    });
+}
+
+/// Routes a cancel click (`×`) from the flyout, bottom status strip, or floating card through `on_cancel` if present
+/// (closing the Status Center popup first and targeting a real main browser window so dialogs are never hidden on `ScPopup`).
+pub(crate) fn request_cancel(ops: &Entity<Ops>, id: u64, from_window: Option<AnyWindowHandle>, cx: &mut App) {
+    let (cb, owner) = {
+        let o = ops.read(cx);
+        let cb = o.ops.iter().find(|x| x.id == id && x.phase == OpPhase::Running).and_then(|x| x.on_cancel.clone());
+        (cb, o.owner)
+    };
+    if let Some(cb) = cb {
+        ops.update(cx, |o, cx| o.close(cx));
+        let browsers = crate::workspace::browser_windows(cx);
+        let target_window = owner
+            .filter(|w| browsers.iter().any(|b| b.window_id() == w.window_id()))
+            .or_else(|| from_window.filter(|w| browsers.iter().any(|b| b.window_id() == w.window_id())))
+            .or_else(|| browsers.first().copied());
+        cx.defer(move |cx| cb(target_window, cx));
+    } else {
+        ops.update(cx, |o, cx| o.cancel_op(id, cx));
+    }
+}
+
+/// Programmatically cancels running operation `id` (called after an `on_cancel` confirmation succeeds).
+pub fn cancel_op_by_id(cx: &mut App, id: u64) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        ops.cancel_op(id, cx);
+    });
+}
+
 /// Takes a finished operation off the list (an automatic run that found nothing to do should
 /// not leave a row behind).
 pub fn remove(cx: &mut App, id: u64) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
         ops.ops.retain(|o| o.id != id || o.phase == OpPhase::Running);
+        ops.expanded.retain(|eid| ops.ops.iter().any(|o| o.id == *eid));
         cx.notify();
     });
 }
 
 fn short(p: &Path) -> String {
     rf_core::history::display_name(p)
+}
+
+/// Whether one of `paths` is a whole drive or a whole share of a server (`C:\`, `\\nas\photos`), not something in one. Neither can be
+/// deleted or moved: only everything in it would go, and the drive or share itself stays, empty.
+pub(crate) fn has_root(paths: &[std::path::PathBuf]) -> bool {
+    paths.iter().any(|p| p.parent().is_none())
+}
+
+/// Says why nothing was done to a drive or a share ([`has_root`]).
+pub(crate) fn root_notice(cx: &mut App) {
+    start(cx, t!("Sürücü veya paylaşım silinemez ya da taşınamaz").to_string(), |_| {
+        Err(anyhow::anyhow!(t!("Yalnızca içindekiler silinirdi. Açıp içinden seçin.")))
+    });
 }
 
 /// Copy/move with progress in the Status Center.
@@ -1248,6 +1329,9 @@ fn transfer_inner(
     after: Option<Box<dyn FnOnce(Vec<std::path::PathBuf>, &mut App)>>,
     paste_window: Option<AnyWindowHandle>,
 ) {
+    if kind == Transfer::Move && has_root(&sources) {
+        return root_notice(cx);
+    }
     // a move takes the folders away: nothing of ours may hold one under them first (issue 1236; see `delete_ex`)
     if kind == Transfer::Move && !sources.iter().any(|p| rf_core::hyperdrive::is_cloud(p)) {
         cx.defer(move |cx| {
@@ -1338,14 +1422,14 @@ fn transfer_now(
                 noted.note(kind, &sources, &dest);
                 // (names already on the server are asked about first, as a copy on this PC asks: an upload wrote over them, #1716)
                 let there = rf_win::remote::list(&url)?;
-                let same = |a: &str, b: &str| rf_win::remote::same_name(&url, a, b);
+                let same = |name: &str| rf_win::remote::name_key(&url, name);
                 let no_ask = |list: &[rf_win::fastcopy::Conflict]| Some(vec![rf_win::fastcopy::Resolve::KeepBoth; list.len()]);
                 let ask: &dyn Fn(&[rf_win::fastcopy::Conflict]) -> Option<Vec<rf_win::fastcopy::Resolve>> = match &t.ask {
                     Some(ask) => ask,
                     None => &no_ask,
                 };
                 let Some(plan) = plan_upload(&sources, &dest, &there, &same, ask) else { return Ok(false) };
-                let Some(sent) = upload_planned(plan, &t.cancel, |s, name| rf_win::remote::upload_tree_as(s, &url, name))? else { return Ok(false) };
+                let Some(sent) = upload_planned(plan, &t, |s, name| rf_win::remote::upload_tree_as(s, &url, name))? else { return Ok(false) };
                 // (a move takes away here only what went up: what was skipped stays)
                 if kind == Transfer::Move && !sent.is_empty() {
                     fileops::delete(&sent, false)?;
@@ -2151,22 +2235,36 @@ fn extract_now(cx: &mut App, archive: std::path::PathBuf, to: ExtractTo) {
 }
 
 /// What an upload of `sources` into the server folder `dest` sends, and under which name: a name the folder already has (`there`,
-/// compared by `same`) is asked about (`ask`) as a copy on this PC asks. Replace sends it as it is (a folder is written into),
+/// compared by `key`) is asked about (`ask`) as a copy on this PC asks. Replace sends it as it is (a folder is written into),
 /// Skip leaves it out, Keep both and "another name" send it under a free name. A file against a folder cannot replace: it is
 /// kept beside. `None`: the question was cancelled, nothing is sent.
 fn plan_upload(
     sources: &[std::path::PathBuf],
     dest: &std::path::Path,
     there: &[rf_core::Entry],
-    same: &dyn Fn(&str, &str) -> bool,
+    key: &dyn Fn(&str) -> String,
     ask: &dyn Fn(&[rf_win::fastcopy::Conflict]) -> Option<Vec<rf_win::fastcopy::Resolve>>,
 ) -> Option<Vec<(std::path::PathBuf, String)>> {
     use rf_win::fastcopy::{Conflict, Resolve};
     let mut plan: Vec<(std::path::PathBuf, String)> = Vec::new();
     let mut clashes: Vec<(Conflict, String)> = Vec::new();
+    let mut existing = std::collections::HashMap::new();
+    for e in there {
+        existing.entry(key(&e.name)).or_insert(e);
+    }
+    let occupied = |name: &str, used: &HashSet<String>| {
+        let k = key(name);
+        existing.contains_key(&k) || used.contains(&k)
+    };
+    let mut used = HashSet::new();
+    let mut duplicates = Vec::new();
     for s in sources {
         let name = s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let Some(e) = there.iter().find(|e| same(&e.name, &name)) else {
+        let k = key(&name);
+        let Some(e) = existing.get(&k) else {
+            if !used.insert(k) {
+                duplicates.push(plan.len());
+            }
             plan.push((s.clone(), name));
             continue;
         };
@@ -2186,6 +2284,13 @@ fn plan_upload(
             name,
         ));
     }
+    // Two folders can supply the same name. A move would delete both originals after the second upload
+    // overwrote the first (#2190). Reserve the original names before picking numbers for the others.
+    for i in duplicates {
+        let (s, name) = &mut plan[i];
+        *name = rf_win::remote::kept_name(name, s.is_dir(), &|n| occupied(n, &used));
+        used.insert(key(name));
+    }
     if clashes.is_empty() {
         return Some(plan);
     }
@@ -2194,7 +2299,7 @@ fn plan_upload(
         let r = if r == Resolve::Replace && c.mismatched() { Resolve::KeepBoth } else { r };
         let wanted = match &r {
             Resolve::Skip => continue,
-            Resolve::Replace => {
+            Resolve::Replace if used.insert(key(&name)) => {
                 plan.push((c.src, name));
                 continue;
             }
@@ -2202,8 +2307,9 @@ fn plan_upload(
             _ => name,
         };
         // (a name neither on the server nor given to another item of this upload)
-        let taken = |n: &str| there.iter().any(|e| same(&e.name, n)) || plan.iter().any(|(_, p)| same(p, n));
+        let taken = |n: &str| occupied(n, &used);
         let name = if taken(&wanted) { rf_win::remote::kept_name(&wanted, c.src_dir, &taken) } else { wanted };
+        used.insert(key(&name));
         plan.push((c.src, name));
     }
     Some(plan)
@@ -2213,18 +2319,21 @@ fn plan_upload(
 /// went up; a move then takes nothing away here.
 fn upload_planned(
     plan: Vec<(std::path::PathBuf, String)>,
-    cancel: &AtomicBool,
+    t: &Tracker,
     mut upload: impl FnMut(&std::path::Path, &str) -> std::io::Result<()>,
 ) -> std::io::Result<Option<Vec<std::path::PathBuf>>> {
+    // We upload one file or folder at a time. Count only what is left after Skip (#3412).
+    let total = plan.len() as u32;
     let mut sent = Vec::new();
     for (s, name) in plan {
-        if cancel.load(Ordering::Relaxed) {
+        if t.cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
+        (t.on_progress)(total, sent.len() as u32, Some(name.clone()));
         upload(&s, &name)?;
         sent.push(s);
     }
-    Ok((!cancel.load(Ordering::Relaxed)).then_some(sent))
+    Ok((!t.cancel.load(Ordering::Relaxed)).then_some(sent))
 }
 
 /// What happens to the files whose names are taken where an archive is extracted: the question a copy asks, or what Settings says
@@ -2574,6 +2683,9 @@ pub(crate) enum DeleteHistory {
 }
 
 pub(crate) fn delete_ex(cx: &mut App, paths: Vec<std::path::PathBuf>, permanent: bool, history: DeleteHistory) {
+    if has_root(&paths) {
+        return root_notice(cx);
+    }
     // first nothing of ours may hold a folder under these (issue 1236): after the update that asked for the delete, as it updates
     // every window
     cx.defer(move |cx| {
@@ -2686,6 +2798,9 @@ pub fn sync_taskbar(ops: &Entity<Ops>, cx: &mut App) {
         return;
     }
     LAST.with(|l| l.set((state, windows.len())));
+    #[cfg(target_os = "linux")]
+    rf_win::taskbar_progress::set(0, state);
+    #[cfg(not(target_os = "linux"))]
     for w in windows {
         let _ = w.update(cx, |_, window, _| {
             use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -3024,12 +3139,13 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                 })
                 .hover(|s| s.bg(p.pressed))
                 .child(Icon::new(L::X).size(icon::XS))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     if running {
-                        ops_e.update(cx, |o, cx| o.cancel_op(op_id, cx));
+                        request_cancel(&ops_e, op_id, Some(window.window_handle()), cx);
                     } else {
                         ops_e.update(cx, |o, cx| {
                             o.ops.retain(|x| x.id != op_id);
+                            o.expanded.remove(&op_id);
                             cx.notify();
                         })
                     }
@@ -3096,6 +3212,16 @@ fn fmt_duration_with(secs: f32, (sec, min, hour): (&str, &str, &str)) -> String 
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_and_a_share_are_told_from_what_is_in_them() {
+        let root = |p: &str| super::has_root(&[r"C:\a\b.txt".into(), p.into()]);
+        assert!(root(r"\\nas\photos") && root(r"\\nas\photos\") && root(r"\\?\UNC\nas\photos") && root(r"D:\"));
+        // (the way the list of a server's shares names them)
+        assert!(super::has_root(&[std::path::Path::new(r"\\nas").join("photos")]));
+        assert!(!root(r"\\nas\photos\2026") && !root(r"D:\photos") && !root("ftp://nas/photos"));
+    }
+
     /// Issues 5064 and 4376: an empty folder of the temp folder (FileZilla's and WinSCP's drag) goes to Windows' engine; a folder
     /// with something in it, or one outside the temp folder, does not.
     #[test]
@@ -3528,20 +3654,59 @@ mod tests {
     }
 
     #[test]
+    fn an_upload_reports_the_current_name_and_only_finished_items() {
+        use super::{AtomicBool, Tracker, upload_planned};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tracker = Tracker::new(Box::new(move |total, done, name| {
+            tx.send((total, done, name.unwrap())).unwrap();
+        }), AtomicBool::new(false).into());
+        let plan = vec![("a".into(), "a (2)".into()), ("b".into(), "b".into()), ("c".into(), "c".into())];
+        let result = upload_planned(plan, &tracker, |_, name| {
+            let (total, done, current) = rx.try_recv().unwrap();
+            assert_eq!(current, name);
+            assert_eq!((total, done), (3, if name == "a (2)" { 0 } else { 1 }));
+            if name == "b" {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(rx.try_recv().is_err(), "no progress past the failed file");
+    }
+
+    #[test]
     fn a_cancelled_upload_stops_and_leaves_a_move_nothing_to_delete() {
-        use super::{AtomicBool, upload_planned};
+        use super::{AtomicBool, Tracker, upload_planned};
+        let tracker = || Tracker::new(Box::new(|_, _, _| {}), AtomicBool::new(false).into());
         let plan = || vec![("a".into(), "a".into()), ("b".into(), "b".into())];
         for cancel_at in ["a", "b"] {
-            let (cancel, mut up) = (AtomicBool::new(false), Vec::new());
-            let sent = upload_planned(plan(), &cancel, |_, name| {
+            let (t, mut up) = (tracker(), Vec::new());
+            let sent = upload_planned(plan(), &t, |_, name| {
                 up.push(name.to_string());
-                cancel.store(name == cancel_at, Ordering::Relaxed);
+                t.cancel.store(name == cancel_at, Ordering::Relaxed);
                 Ok(())
             });
             assert_eq!(sent.unwrap(), None);
             assert_eq!(up.last().map(String::as_str), Some(cancel_at), "nothing after it is sent");
         }
-        assert_eq!(upload_planned(plan(), &AtomicBool::new(false), |_, _| Ok(())).unwrap().unwrap().len(), 2);
+        assert_eq!(upload_planned(plan(), &tracker(), |_, _| Ok(())).unwrap().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn an_upload_keeps_same_named_files_from_different_folders() {
+        use rf_core::{Entry, EntryKind};
+        let sources = ["one/report.txt", "two/report.txt", "three/report (2).txt", "four/REPORT.TXT"].map(std::path::PathBuf::from);
+        let names = |url: &str, there: &[Entry]| {
+            let key = |n: &str| rf_win::remote::name_key(url, n);
+            let plan = plan_upload(&sources, std::path::Path::new(url), there, &key, &|list| {
+                Some(vec![Resolve::Replace; list.len()])
+            }).unwrap();
+            sources.each_ref().map(|s| plan.iter().find(|(p, _)| p == s).unwrap().1.clone())
+        };
+        assert_eq!(names("sftp://h/", &[]), ["report.txt", "report (3).txt", "report (2).txt", "REPORT.TXT"]);
+        assert_eq!(names("ftp://h/", &[]), ["report.txt", "report (3).txt", "report (2).txt", "REPORT (4).TXT"]);
+        let there = ["report.txt", "report (3).txt"].map(|n| Entry::new(n, EntryKind::File, 1, 0, 0, 0));
+        assert_eq!(names("ftp://h/", &there), ["report.txt", "report (4).txt", "report (2).txt", "REPORT (5).TXT"]);
     }
 
     /// An upload onto a server asks about the names already there, as a copy on this PC does (#1716: it wrote over them).
@@ -3565,7 +3730,7 @@ mod tests {
             Entry::new("docs", EntryKind::Dir, 0, 0, 0, 0),
             Entry::new("NEW.TXT", EntryKind::File, 9, 0, 0, 0),
         ];
-        let exact = |a: &str, b: &str| a == b;
+        let exact = |n: &str| n.to_string();
         let sources: Vec<_> = ["a.txt", "new.txt", "b.txt", "c.txt", "d.txt", "docs"].iter().map(|n| src(n)).collect();
         let asked = std::cell::RefCell::new(Vec::new());
         let ask = |list: &[rf_win::fastcopy::Conflict]| {
@@ -3593,7 +3758,7 @@ mod tests {
         // a cancelled question sends nothing
         assert!(plan_upload(&sources, dest, &there, &exact, &|_| None).is_none());
         // on FTP the case does not tell names apart: new.txt is asked about too
-        let any_case = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+        let any_case = |n: &str| n.to_lowercase();
         let n = std::cell::Cell::new(0);
         let count = |list: &[rf_win::fastcopy::Conflict]| {
             n.set(list.len());
