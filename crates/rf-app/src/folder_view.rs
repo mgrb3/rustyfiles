@@ -5711,7 +5711,7 @@ impl FolderView {
                     self.load(cx);
                     return;
                 }
-                Msg::Done(Err(e)) if e.contains("bulunamadı") => {
+                Msg::Done(Err(e)) if folder_is_gone(&e) => {
                     // The folder we are showing was deleted/renamed away: step up.
                     self.soft_pending = None;
                     if let Some(parent) = self.location().parent() {
@@ -5729,6 +5729,13 @@ impl FolderView {
                     if let Some(root) = self.location().path().and_then(rf_win::network::server_root) {
                         cx.emit(FolderEvent::NetworkSharePassword(root, rf_win::gvfs::share_login_refused(&e)));
                     }
+                    return;
+                }
+                // Any other failure, as for a server above: a share that is asleep, a folder that may no longer be read, a listing cut off
+                // halfway. What had come was put in place, so F5 on a share that did not answer showed an empty folder and no word why.
+                // (Linux keeps its own way: a folder that is gone empties there, and is watched for)
+                Msg::Done(Err(_)) if cfg!(not(target_os = "linux")) => {
+                    self.load(cx);
                     return;
                 }
                 Msg::Done(r) => {
@@ -15290,6 +15297,25 @@ fn watch_failed(path: &std::path::Path, shown: PathBuf, again: bool, e: &anyhow:
     {
         let _ = shown;
         None
+    }
+}
+
+/// Whether a listing's error says that the folder itself is no longer there, so that its parent is shown instead. A network that
+/// can't be reached says "bulunamadı" too, and the folder is most likely still there: a share gone for a moment moved the tab up.
+fn folder_is_gone(error: &str) -> bool {
+    error.contains("bulunamadı") && error != rf_win::ListError::NetworkPath.to_string()
+}
+
+#[cfg(all(test, windows))]
+mod gone_tests {
+    use rf_win::ListError;
+
+    #[test]
+    fn only_a_folder_that_is_gone_is_left_for_its_parent() {
+        assert!(super::folder_is_gone(&ListError::NotFound.to_string()));
+        for e in [ListError::NetworkPath, ListError::ServerSilent, ListError::AccessDenied, ListError::Os(59)] {
+            assert!(!super::folder_is_gone(&e.to_string()), "{e}");
+        }
     }
 }
 
