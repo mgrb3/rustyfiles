@@ -798,27 +798,6 @@ pub fn wifi_text(s: &WifiSnapshot, net: Option<&NetworkSnapshot>, w: Words) -> T
     TileText { title: "Wi-Fi".into(), subtitle, active: s.power == Power::On }
 }
 
-/// The Wi-Fi version, short ("6E", "7"): the standard of the connection in use while there is one, else the highest the card
-/// supports. (At first it was the
-/// connection's alone, as Windows' network properties and the quick settings of phones show it, and on a PC on Ethernet the tile then
-/// said nothing. macOS's detailed Wi-Fi menu also tells the card's supported modes while not connected.)
-pub fn wifi_tag(s: &WifiSnapshot) -> Option<String> {
-    match s.standard {
-        Some(st) if s.power == Power::On => Some(st.short()),
-        _ => s.card_generation.map(|g| g.to_string()),
-    }
-}
-
-/// "Wi-Fi 6E", or "Wi-Fi" when no standard is known.
-pub fn wifi_title(s: &WifiSnapshot) -> String {
-    wifi_tag(s).map_or_else(|| "Wi-Fi".into(), |t| format!("Wi-Fi {t}"))
-}
-
-/// The Bluetooth adapter's version, when Windows tells it: "5.4".
-pub fn bluetooth_tag(s: &BluetoothSnapshot) -> Option<String> {
-    s.version.map(str::to_string)
-}
-
 /// What a connected device's row says, as Windows words it: which of its sound can be used now, if that is known (a mouse has none,
 /// and says only that it is connected). The key of the text (`i18n::t`).
 pub fn bt_connected_key(voice: bool, music: bool) -> &'static str {
@@ -828,11 +807,6 @@ pub fn bt_connected_key(voice: bool, music: bool) -> &'static str {
         (false, true) => "Bağlı · müzik",
         (false, false) => "Bağlı",
     }
-}
-
-/// "Bluetooth 5.4", or "Bluetooth".
-pub fn bluetooth_title(s: &BluetoothSnapshot) -> String {
-    bluetooth_tag(s).map_or_else(|| "Bluetooth".into(), |t| format!("Bluetooth {t}"))
 }
 
 /// One row of the network tile's detail: a name, what it is, and for the modem the address of its own pages (a click opens them).
@@ -1217,29 +1191,6 @@ mod tests {
     fn wifi(power: Power, nets: &[(&str, u8, bool)]) -> WifiSnapshot {
         let networks = nets.iter().map(|(ssid, bars, connected)| rf_win::sysstatus::wifi::Network { ssid: ssid.to_string(), bars: *bars, secured: true, profile: None, connected: *connected, auth: rf_win::sysstatus::wifi::Auth::Wpa2 }).collect();
         WifiSnapshot { available: true, power, networks, listing: Listing::Ok, standard: None, card_generation: None }
-    }
-
-    /// The tiles name the Wi-Fi standard of the connection in use and the Bluetooth adapter's version.
-    #[test]
-    fn the_titles_name_the_wifi_standard_in_use_and_the_bluetooth_version() {
-        use rf_win::sysstatus::wifi::Standard;
-        let mut w = wifi(Power::On, &[("Ev", 5, true)]);
-        assert_eq!((wifi_tag(&w), wifi_title(&w)), (None, "Wi-Fi".into()), "the standard not known: the plain name");
-        w.standard = Some(Standard { generation: 6, six_ghz: true });
-        assert_eq!((wifi_tag(&w), wifi_title(&w)), (Some("6E".into()), "Wi-Fi 6E".into()));
-        assert_eq!(wifi_text(&w, None, TR).title, "Wi-Fi", "the tile's name stays short: the tag stands beside it");
-        w.power = Power::Off;
-        assert_eq!(wifi_tag(&w), None, "off: no standard, whatever was last read");
-        w.card_generation = Some(7);
-        assert_eq!((wifi_tag(&w), wifi_title(&w)), (Some("7".into()), "Wi-Fi 7".into()), "off or not connected: the card's best");
-        w.power = Power::On;
-        assert_eq!(wifi_tag(&w), Some("6E".into()), "connected: the connection's, not the card's");
-        let mut b = bt(Power::On, &[]);
-        assert_eq!((bluetooth_tag(&b), bluetooth_title(&b)), (None, "Bluetooth".into()));
-        b.version = Some("5.4");
-        assert_eq!((bluetooth_tag(&b), bluetooth_title(&b)), (Some("5.4".into()), "Bluetooth 5.4".into()));
-        b.power = Power::Off;
-        assert_eq!(bluetooth_tag(&b), Some("5.4".into()), "the adapter's version, whether it is on or not");
     }
 
     #[test]
