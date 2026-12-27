@@ -794,6 +794,7 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("hd_torrent_notices", Some(AddonHyperDownload), Top),
     p("hd_auto_extract", Some(AddonHyperDownload), Top),
     p("hd_auto_extract_recycle", Some(AddonHyperDownload), Top),
+    p("hd_autostart_unfinished_torrents", Some(AddonHyperDownload), Top),
     p("hd_pinned_top", Some(AddonHyperDownload), Top),
     // 1.10 HyperTask
     p("dock_hypertask", Some(AddonHyperTask), Top),
@@ -1524,6 +1525,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("hd_torrent_notices", "Torrent başlayınca ve bitince bildir", Shown::Switch),
     ("hd_auto_extract", "Arşivleri otomatik çıkar", Shown::Switch),
     ("hd_auto_extract_recycle", "Çıkardıktan sonra arşivi Geri Dönüşüm Kutusu'na taşı", Shown::Switch),
+    ("hd_autostart_unfinished_torrents", "Bitmemiş torrentler için otomatik başlat", Shown::Switch),
     ("hypertask_key", "Ctrl+Shift+Esc HyperTask'i açsın", Shown::Switch),
     ("hypersnip_snip", "Ekran alıntısını hypersnip alsın", Shown::Switch),
     ("hyperdrive_enabled", "hyperdrive hesaplarını göster", Shown::Switch),

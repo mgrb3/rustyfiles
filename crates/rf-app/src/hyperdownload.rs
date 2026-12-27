@@ -5,11 +5,11 @@
 //! speed, pause and cancel.
 
 use crate::settings::SettingsExt as _;
+use gpui::{AppContext as _, Focusable as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AppContext as _, Focusable as _};
 use serde_json::{Value, json};
 
 pub const ID: &str = "hyperdownload";
@@ -45,6 +45,55 @@ pub fn register_host() {
 fn host_file(settings: &crate::settings::Settings, data: &Path, me: Option<&Path>) -> Value {
     let downloads = download_folder(settings).unwrap_or_else(|| data.to_path_buf());
     json!({ "data": data, "downloads": downloads, "rustyfiles": me })
+}
+
+/// Reads the current HTTP/HTTPS proxy config from the running daemon or `options.json`.
+pub fn proxy_get() -> Value {
+    if let Some(r) = running()
+        && let Ok(v) = r.call("hd.getProxy", vec![])
+    {
+        return v;
+    }
+    if let Some(dir) = data_dir()
+        && let Ok(bytes) = std::fs::read(dir.join("options.json"))
+        && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+        && let Some(p) = v.get("proxy")
+    {
+        return json!({
+            "mode": p.get("mode").and_then(Value::as_str).unwrap_or("system"),
+            "url": p.get("url").and_then(Value::as_str).unwrap_or(""),
+            "username": p.get("username").and_then(Value::as_str).unwrap_or(""),
+            "hasPassword": p.get("password").and_then(Value::as_str).is_some_and(|s| !s.is_empty()),
+            "bypass": p.get("bypass").and_then(Value::as_str).unwrap_or(""),
+        });
+    }
+    json!({ "mode": "system", "url": "", "username": "", "hasPassword": false, "bypass": "" })
+}
+
+/// Saves proxy settings to the running daemon (and `options.json`). Starts HyperDownload if needed so DPAPI encryption stays in the daemon.
+pub fn proxy_set(cfg: Value) -> Result<(), String> {
+    let rpc = connect().map_err(|e| match e {
+        Unavailable::NotInstalled => "hyperdownload is not installed".to_string(),
+        Unavailable::NoAnswer(m) => m,
+    })?;
+    rpc.call("hd.setProxy", vec![cfg]).map(|_| ())
+}
+
+/// Tests `cfg` through HyperDownload's HTTP/SOCKS5 engine. Returns `(http_status, elapsed_ms, effective_proxy)`.
+pub fn proxy_test(cfg: Value) -> Result<(u16, u64, String), String> {
+    let rpc = connect().map_err(|e| match e {
+        Unavailable::NotInstalled => "hyperdownload is not installed".to_string(),
+        Unavailable::NoAnswer(m) => m,
+    })?;
+    let v = rpc.call("hd.testProxy", vec![cfg])?;
+    if v.get("ok").and_then(Value::as_bool) == Some(true) {
+        let status = v.get("status").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let ms = v.get("elapsedMs").and_then(Value::as_u64).unwrap_or(0);
+        let eff = v.get("effectiveProxy").and_then(Value::as_str).unwrap_or("direct").to_string();
+        Ok((status, ms, eff))
+    } else {
+        Err(v.get("error").and_then(Value::as_str).unwrap_or("proxy test failed").to_string())
+    }
 }
 
 /// [`register_host`] with the settings as they are NOW.
@@ -109,8 +158,9 @@ fn manifest_allows_all(manifest: &Value) -> bool {
 pub fn refresh_host_if_stale() {
     let Some(exe) = crate::addons::program(ID) else { return };
     let Some(dir) = exe.parent() else { return };
-    let current = std::fs::read(dir.join("native-host.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    if !current.is_some_and(|m| manifest_allows_all(&m)) {
+    let read = |name: &str| std::fs::read(dir.join(name)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    // (and `host.json` from before rustyfiles asked where a browser's download goes: the add-on would go on without the question)
+    if !read("native-host.json").is_some_and(|m| manifest_allows_all(&m)) || !read("host.json").is_some_and(|h| h["askFirst"] == true) {
         register_host();
     }
 }
@@ -219,29 +269,6 @@ fn app_paths(_exe: &str) -> Vec<PathBuf> {
     Vec::new()
 }
 
-/// hyperdownload's own window program, beside its engine, when the installed version has one (0.3 and later).
-pub fn window_exe() -> Option<PathBuf> {
-    crate::addons::program(ID).map(|e| e.with_file_name("hyperdownload-window.exe")).filter(|p| p.is_file())
-}
-
-/// Starts hyperdownload's window with `args` (none: its list; `--settings`; `--watch <gid> <file from 1>`), with rustyfiles'
-/// theme, language and look. False when the installed hyperdownload has no window (an older version): the caller does what it
-/// did before (the owner's choice, 2026-12-24: hyperdownload's own window, inalterm-like, with rustyfiles' page kept behind a switch).
-pub fn open_window(args: Vec<String>, cx: &mut gpui::App) -> bool {
-    let Some(exe) = window_exe() else { return false };
-    crate::addons_page::start_program_with(exe, args, cx);
-    true
-}
-
-/// Watch a torrent's file: hyperdownload's own player when it has one (buffering, tracks, subtitles, resume), else DirectLook on
-/// the engine's stream.
-pub fn watch(gid: &str, file: usize, stream: PathBuf, cx: &mut gpui::App) {
-    if open_window(vec!["--watch".into(), gid.to_string(), file.to_string()], cx) {
-        return;
-    }
-    crate::look::ipc::send(crate::look::ipc::Msg::Show(stream, crate::look::ShowOpts::default()), true);
-}
-
 /// A torrent's start or end as a Windows notification (when `hd_torrent_notices` is on): Watch for a video while it downloads, Show
 /// in folder once it is done; a click on the notification itself does the same. The start and the end share one tag, so the end
 /// replaces the start. Called on the download's own thread; the notification is posted on a thread of its own (toast_post::show).
@@ -285,10 +312,295 @@ fn torrent_notice(gid: &str, title: &str, name: &str, watch: Option<(PathBuf, St
 #[cfg(not(windows))]
 fn torrent_notice(_gid: &str, _title: &str, _name: &str, _watch: Option<(PathBuf, String, usize)>, _done: Option<PathBuf>) {}
 
-/// Shows a download HyperDownload already has (handed over by the browser) as a card, into the Downloads folder.
+/// Shows a download HyperDownload already has (one the browser extension handed it) as a card of the Status Center.
 pub fn follow(gid: String, cx: &mut gpui::App) {
     let dir = download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_default();
     download_source(Source::Follow(gid), dir, cx)
+}
+
+/// GIDs currently followed by an active Status Center card so re-opening the same link never spawns duplicate cards
+/// (which also multiplied the speed/item count in the bottom strip).
+static FOLLOWED_GIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn is_following(gid: &str) -> bool {
+    !gid.is_empty() && FOLLOWED_GIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(gid)
+}
+
+fn try_claim_follow(gid: &str) -> bool {
+    if gid.is_empty() {
+        return false;
+    }
+    FOLLOWED_GIDS.lock().unwrap_or_else(|e| e.into_inner()).insert(gid.to_string())
+}
+
+struct FollowGuard(Option<String>);
+
+impl FollowGuard {
+    fn claim(&mut self, gid: &str) -> bool {
+        if self.0.as_deref() == Some(gid) {
+            return true;
+        }
+        if !try_claim_follow(gid) {
+            return false;
+        }
+        if let Some(old) = self.0.replace(gid.to_string()) {
+            FOLLOWED_GIDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
+        }
+        true
+    }
+}
+
+impl Drop for FollowGuard {
+    fn drop(&mut self) {
+        if let Some(gid) = self.0.take() {
+            FOLLOWED_GIDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&gid);
+        }
+    }
+}
+
+/// The speed limits, slow mode with its schedule, and the queue's size. hyperdownload keeps them (its own page and the browsers' popup
+/// change them too), so they are read from it and changed there: a second copy in rustyfiles' settings would only drift apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// KB/s, 0: no limit.
+    pub down: u64,
+    pub up: u64,
+    pub slow: bool,
+    pub slow_down: u64,
+    pub slow_up: u64,
+    pub scheduled: bool,
+    /// Minutes after midnight.
+    pub from: u64,
+    pub to: u64,
+    /// Monday is bit 0.
+    pub days: u64,
+    /// Downloads at a time, 0: no limit.
+    pub at_once: u64,
+}
+
+/// What hyperdownload has when nothing was ever changed.
+const LIMITS: Limits =
+    Limits { down: 0, up: 0, slow: false, slow_down: 1024, slow_up: 256, scheduled: false, from: 9 * 60, to: 23 * 60, days: 0x7f, at_once: 0 };
+
+/// The most downloads at a time hyperdownload takes.
+pub const MOST_AT_ONCE: u64 = 10;
+
+static LIMITS_SEEN: std::sync::Mutex<Limits> = std::sync::Mutex::new(LIMITS);
+
+/// From `aria2.getGlobalOption` (text) or `options.json` (numbers); both use the same names. What is missing is `or`'s. Pure.
+fn limits_of(v: &Value, or: Limits) -> Limits {
+    let num = |k: &str| v.get(k).and_then(|x| x.as_u64().or_else(|| x.as_str()?.parse().ok()));
+    let on = |k: &str| v.get(k).and_then(|x| x.as_bool().or_else(|| x.as_str()?.parse().ok()));
+    let kb = |k: &str, or: u64| num(k).map_or(or, |n| n.div_ceil(1024));
+    Limits {
+        down: kb("max-overall-download-limit", or.down),
+        up: kb("max-overall-upload-limit", or.up),
+        slow: on("hd-slow-mode").unwrap_or(or.slow),
+        slow_down: kb("hd-alt-download-limit", or.slow_down),
+        slow_up: kb("hd-alt-upload-limit", or.slow_up),
+        scheduled: on("hd-slow-schedule-enabled").unwrap_or(or.scheduled),
+        from: num("hd-slow-schedule-start").unwrap_or(or.from),
+        to: num("hd-slow-schedule-end").unwrap_or(or.to),
+        days: num("hd-slow-schedule-days").unwrap_or(or.days),
+        at_once: num("max-concurrent-downloads").unwrap_or(or.at_once),
+    }
+}
+
+/// The limits as last seen (no wait: for drawing).
+pub fn limits() -> Limits {
+    *LIMITS_SEEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Looks at the limits again, from the running add-on or else from its file. Whether they changed. Blocking: off the UI thread.
+pub fn look_at_limits(rpc: Option<&Rpc>) -> bool {
+    let answer = match rpc {
+        Some(r) => r.call("aria2.getGlobalOption", vec![]).ok(),
+        None => data_dir().and_then(|d| std::fs::read(d.join("options.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()),
+    };
+    let Some(answer) = answer else { return false };
+    let now = limits_of(&answer, LIMITS);
+    std::mem::replace(&mut *LIMITS_SEEN.lock().unwrap_or_else(|e| e.into_inner()), now) != now
+}
+
+/// Changes options of hyperdownload by their own names, starting it when it is not running (it writes them down itself). The new
+/// values show at once; when it refuses them, the ones it has come back.
+pub fn change_options(change: Value, cx: &mut gpui::App) {
+    {
+        let mut seen = LIMITS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        *seen = limits_of(&change, *seen);
+    }
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .spawn(async move {
+                match connect() {
+                    Ok(rpc) => {
+                        if let Err(e) = rpc.call("aria2.changeGlobalOption", vec![change]) {
+                            log::warn!("hyperdownload refused a setting: {e}");
+                        }
+                        look_at_limits(Some(&rpc));
+                    }
+                    Err(_) => {
+                        look_at_limits(None);
+                    }
+                }
+            })
+            .await;
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+/// A limit in KB/s as hyperdownload takes it (bytes per second).
+pub fn rate_text(kbps: u64) -> Value {
+    json!(kbps.saturating_mul(1024).to_string())
+}
+
+/// "HH:MM" as minutes after midnight. Pure.
+pub fn minutes_of(text: &str) -> Option<u64> {
+    let (h, m) = text.trim().split_once(':')?;
+    let part = |s: &str, below: u64| s.parse::<u64>().ok().filter(|n| (1..=2).contains(&s.len()) && *n < below);
+    Some(part(h, 24)? * 60 + part(m, 60)?)
+}
+
+pub fn clock_text(minutes: u64) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// Returns available bytes on the volume containing `dir`, walking up to the nearest existing ancestor.
+#[cfg(windows)]
+pub fn free_disk_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_bytes_available: *mut u64,
+            total_bytes: *mut u64,
+            total_free_bytes: *mut u64,
+        ) -> i32;
+    }
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.exists() {
+            let wide: Vec<u16> = p.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+            let mut avail: u64 = 0;
+            let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+            return (ok != 0).then_some(avail);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn free_disk_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
+/// Says no when a torrent's chosen files do not fit in `dir` (hyperdownload looks at web downloads only). Files that are there
+/// already are only checked, so then it is not asked. Blocking.
+fn room_for_torrent(torrent: &[u8], chosen: Option<&[usize]>, dir: &Path) -> anyhow::Result<()> {
+    let Some((name, files)) = torrent_file_list(torrent) else { return Ok(()) };
+    let need: u64 = files.iter().enumerate().filter(|(i, _)| chosen.is_none_or(|c| c.contains(i))).map(|(_, (_, n))| *n).sum();
+    if dir.join(&name).exists() || files.iter().any(|(p, _)| dir.join(p).exists()) {
+        return Ok(());
+    }
+    if let Some(free) = free_disk_space(dir).filter(|free| need > *free) {
+        anyhow::bail!(
+            "{}",
+            crate::t!("{dir} konumunda yeterli alan yok: {need} gerekiyor, {free} boş.")
+                .replace("{dir}", &dir.display().to_string())
+                .replace("{need}", &rf_core::format::size(need))
+                .replace("{free}", &rf_core::format::size(free))
+        );
+    }
+    Ok(())
+}
+
+/// hyperdownload's own window program, beside its engine, when the installed version has one (0.3 and later).
+pub fn window_exe() -> Option<PathBuf> {
+    crate::addons::program(ID).map(|e| e.with_file_name("hyperdownload-window.exe")).filter(|p| p.is_file())
+}
+
+/// Starts hyperdownload's window with `args`, or returns `false` when embedded-only (no `hyperdownload-window.exe`).
+pub fn open_window(args: Vec<String>, cx: &mut gpui::App) -> bool {
+    let Some(exe) = window_exe() else { return false };
+    crate::addons_page::start_program_with(exe, args, cx);
+    true
+}
+
+/// Watch a torrent's file: hyperdownload's own player when it has one, else DirectLook on the engine's stream.
+pub fn watch(gid: &str, file: usize, stream: PathBuf, cx: &mut gpui::App) {
+    if open_window(vec!["--watch".into(), gid.to_string(), file.to_string()], cx) {
+        return;
+    }
+    crate::look::ipc::send(crate::look::ipc::Msg::Show(stream, crate::look::ShowOpts::default()), true);
+}
+
+// ------------------------------------------------------------------ one download: a fresh link, force start, a limit, trackers
+
+/// Replaces the URL of an expired/paused/error HTTP download while keeping `.hdpart` progress (`hd.setUrl`).
+pub fn set_url(gid: &str, url: &str) -> Result<(), String> {
+    let r = running().ok_or_else(|| crate::t!("hyperdownload çalışmıyor").to_string())?;
+    r.call("hd.setUrl", vec![json!(gid), json!(url)]).map(|_| ())
+}
+
+/// Forces a queued or paused download to start immediately bypassing the concurrent limit (`aria2.forceStart`).
+pub fn force_start(gid: &str) -> Result<(), String> {
+    let r = running().ok_or_else(|| crate::t!("hyperdownload çalışmıyor").to_string())?;
+    r.call("aria2.forceStart", vec![json!(gid)]).map(|_| ())
+}
+
+/// Sets a per-download speed cap in KB/s (`0` = unlimited) via `aria2.changeOption`.
+pub fn set_item_download_limit(gid: &str, kbps: u64) -> Result<(), String> {
+    let r = running().ok_or_else(|| crate::t!("hyperdownload çalışmıyor").to_string())?;
+    let val = if kbps == 0 { "0".to_string() } else { format!("{kbps}K") };
+    r.call("aria2.changeOption", vec![json!(gid), json!({ "max-download-limit": val })]).map(|_| ())
+}
+
+/// The trackers of a torrent (addresses) and the peers it is connected to, as `hd.trackers` and `hd.peers` give them.
+pub fn trackers_and_peers(gid: &str) -> (Option<Value>, Option<Value>) {
+    let Some(r) = running() else { return (None, None) };
+    let ask = |method: &str| r.call(method, vec![json!(gid)]).ok();
+    (ask("hd.trackers"), ask("hd.peers"))
+}
+
+/// Reannounces a torrent to its trackers (`hd.reannounce`).
+pub fn reannounce(gid: &str) -> Result<(), String> {
+    let r = running().ok_or_else(|| crate::t!("hyperdownload çalışmıyor").to_string())?;
+    r.call("hd.reannounce", vec![json!(gid)]).map(|_| ())
+}
+
+/// Adds tracker URLs to a torrent (`hd.addTrackers`). Returns the count added.
+pub fn add_trackers(gid: &str, urls: Vec<String>) -> Result<u64, String> {
+    let r = running().ok_or_else(|| crate::t!("hyperdownload çalışmıyor").to_string())?;
+    let v = r.call("hd.addTrackers", vec![json!(gid), json!(urls)])?;
+    Ok(v.get("added").and_then(Value::as_u64).unwrap_or(0))
+}
+
+// ------------------------------------------------------------------ archives unpacked when they are down
+
+static ACTIVE_AUTO_EXTRACTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Number of background auto-extract jobs currently running (used by the queue-finish power countdown).
+pub fn active_auto_extracts() -> usize {
+    ACTIVE_AUTO_EXTRACTS.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct AutoExtractGuard;
+impl AutoExtractGuard {
+    fn new() -> Self {
+        ACTIVE_AUTO_EXTRACTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for AutoExtractGuard {
+    fn drop(&mut self) {
+        ACTIVE_AUTO_EXTRACTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 pub fn is_extractable_archive(path: &Path) -> bool {
@@ -334,8 +646,10 @@ pub fn maybe_auto_extract(path: PathBuf, is_torrent: bool, category_id: Option<S
     if !effective {
         return;
     }
+    let guard = AutoExtractGuard::new();
     cx.background_executor()
         .spawn(async move {
+            let _g = guard;
             if !path.is_file() {
                 return;
             }
@@ -402,24 +716,50 @@ pub enum Unavailable {
     NoAnswer(String),
 }
 
+/// Distinguishes a JSON-RPC error returned by HyperDownload (e.g. "no such download") from a transport/parse failure.
+#[derive(Debug)]
+enum RpcCallError {
+    Remote(String),
+    Transport(String),
+}
+
+impl RpcCallError {
+    fn message(self) -> String {
+        match self {
+            Self::Remote(m) | Self::Transport(m) => m,
+        }
+    }
+}
+
+/// Shared HTTP client for local JSON-RPC polling (bypasses ambient env proxies so tokens/passwords stay on loopback).
+fn rpc_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::LazyLock<ureq::Agent> = std::sync::LazyLock::new(|| {
+        ureq::Agent::config_builder().proxy(None).timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into()
+    });
+    &AGENT
+}
+
 impl Rpc {
-    /// One JSON-RPC call; the secret goes first, as aria2 wants it.
-    pub fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, String> {
+    fn call_detailed(&self, method: &str, params: Vec<Value>) -> Result<Value, RpcCallError> {
         let mut p = vec![json!(format!("token:{}", self.token))];
         p.extend(params);
         let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": p });
-        let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build().into();
-        let resp = agent
+        let resp = rpc_agent()
             .post(&format!("http://127.0.0.1:{}/jsonrpc", self.port))
             .header("Content-Type", "application/json")
             .send(body.to_string())
-            .map_err(|e| e.to_string())?;
-        let text = resp.into_body().read_to_string().map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+        let text = resp.into_body().read_to_string().map_err(|e| RpcCallError::Transport(e.to_string()))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| RpcCallError::Transport(e.to_string()))?;
         match v.get("error") {
-            Some(e) => Err(e.get("message").and_then(Value::as_str).unwrap_or("error").to_string()),
+            Some(e) => Err(RpcCallError::Remote(e.get("message").and_then(Value::as_str).unwrap_or("error").to_string())),
             None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
         }
+    }
+
+    /// One JSON-RPC call; the secret goes first, as aria2 wants it.
+    pub fn call(&self, method: &str, params: Vec<Value>) -> Result<Value, String> {
+        self.call_detailed(method, params).map_err(RpcCallError::message)
     }
 }
 
@@ -480,6 +820,24 @@ pub(crate) fn parse_link_lines(text: &str) -> Result<Vec<(String, Option<String>
         return Err(crate::t!("Bir http, https ya da magnet bağlantısı yazın").to_string());
     }
     Ok(out)
+}
+
+/// Checks if `url` is already actively downloading in HyperDownload. Paused/failed links are allowed through so
+/// HyperDownload automatically updates the link and resumes from saved `.hdpart` progress. Pure given the RPC status list.
+#[cfg(test)]
+pub(crate) fn find_duplicate_gid(statuses: &[Value], url: &str) -> Option<String> {
+    let target = url.trim();
+    for v in statuses {
+        let st = v.get("status").and_then(Value::as_str).unwrap_or("");
+        if st != "active" {
+            continue;
+        }
+        let uri = v.pointer("/files/0/uris/0/uri").and_then(Value::as_str).unwrap_or("");
+        if !uri.is_empty() && uri.eq_ignore_ascii_case(target) {
+            return v.get("gid").and_then(Value::as_str).map(str::to_string);
+        }
+    }
+    None
 }
 
 /// "Bağlantıdan indir…": asks for one or more links (one per line, optional ` sha256:<64-hex>`), filling in clipboard URL if present.
@@ -799,6 +1157,11 @@ pub fn ask_link_for_category(dir: PathBuf, category_id: Option<String>, window: 
     );
 }
 
+/// hyperdownload's own options, by its names. Blocking: off the UI thread.
+pub fn get_global_options() -> Value {
+    connect().ok().and_then(|r| r.call("aria2.getGlobalOption", vec![]).ok()).unwrap_or_default()
+}
+
 /// The running add-on, started first when it is not running. Blocking (up to ~15 s the first time): call it off the UI thread.
 pub fn connect() -> Result<Rpc, Unavailable> {
     let dir = data_dir().ok_or(Unavailable::NoAnswer("no data folder".into()))?;
@@ -834,6 +1197,100 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
 }
 
+/// Whether hyperdownload can go on with `target`: its state file is beside it.
+pub(crate) fn has_resume_state(target: &Path) -> bool {
+    let mut state = target.as_os_str().to_os_string();
+    state.push(".hdpart.json");
+    Path::new(&state).exists()
+}
+
+/// Whether hyperdownload has something to go on with: an unfinished file of its list (`jobs.json`) with its state beside it, or,
+/// with `check_torrents`, a torrent that was not paused.
+pub(crate) fn jobs_have_unfinished(data: &Path, check_torrents: bool) -> bool {
+    if let Ok(bytes) = std::fs::read(data.join("jobs.json"))
+        && let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&bytes)
+        && items.iter().any(|item| {
+            matches!(item.get("status").and_then(Value::as_str), Some("active" | "paused" | "error"))
+                && item.get("target").and_then(Value::as_str).is_some_and(|t| has_resume_state(Path::new(t)))
+        })
+    {
+        return true;
+    }
+    if check_torrents {
+        let torrent_dir = data.join("torrent");
+        let paused_hashes: std::collections::HashSet<String> = std::fs::read(torrent_dir.join("paused.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+            .map(|v| v.into_iter().map(|s| s.to_ascii_lowercase()).collect())
+            .unwrap_or_default();
+        if let Ok(bytes) = std::fs::read(torrent_dir.join("session").join("session.json"))
+            && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(torrents) = v.get("torrents").and_then(Value::as_object)
+        {
+            for entry in torrents.values() {
+                let is_paused = entry.get("is_paused").and_then(Value::as_bool).unwrap_or(false);
+                let hash = entry.get("info_hash").and_then(Value::as_str).unwrap_or_default().to_ascii_lowercase();
+                if !is_paused && !paused_hashes.contains(&hash) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether HyperDownload has unfinished resumable downloads on disk (blocking file check: call off the UI thread).
+pub fn has_unfinished_jobs() -> bool {
+    let Some(data) = data_dir() else { return false };
+    let torrents = crate::settings::Settings::load_readonly().unwrap_or_default().hd_autostart_unfinished_torrents;
+    jobs_have_unfinished(&data, torrents)
+}
+
+/// At rustyfiles startup: if HyperDownload is installed and unfinished `.hdpart.json` downloads (or optionally unfinished torrents)
+/// exist on disk, starts the daemon in the background (which automatically resumes `"active"` downloads and keeps `"paused"` ones
+/// visible with Resume) and attaches Status Center cards for active downloads.
+pub fn resume_on_startup(cx: &mut gpui::App) {
+    if crate::addons::installed(ID).is_none() {
+        return;
+    }
+    let check_torrents = cx.global::<crate::settings::Settings>().hd_autostart_unfinished_torrents;
+    let Some(data) = data_dir() else { return };
+    cx.spawn(async move |cx| {
+        let gids = cx
+            .background_executor()
+            .spawn(async move {
+                if !jobs_have_unfinished(&data, check_torrents) {
+                    return Vec::new();
+                }
+                let Ok(rpc) = connect() else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                if let Ok(Value::Array(active)) = rpc.call("aria2.tellActive", vec![]) {
+                    for v in active {
+                        // Do not show already-finished seeding torrents as "Downloading" in the Status Center.
+                        if v.get("hdSeeding").and_then(Value::as_bool) == Some(true) {
+                            continue;
+                        }
+                        if let Some(gid) = v.get("gid").and_then(Value::as_str) {
+                            out.push(gid.to_string());
+                        }
+                    }
+                }
+                out
+            })
+            .await;
+        if !gids.is_empty() {
+            let _ = cx.update(|cx| {
+                for gid in gids {
+                    follow(gid, cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
+
 /// Downloads in progress by their unfinished file (`<file>.hdpart`): the share done, for that file's icon in its folder.
 static PART_PROGRESS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<PathBuf, f32>>> = std::sync::LazyLock::new(Default::default);
 
@@ -858,6 +1315,11 @@ impl PartMark {
         part.push(".hdpart");
         let part = PathBuf::from(part);
         if let Ok(mut m) = PART_PROGRESS.lock() {
+            if let Some(prev) = self.0.as_ref()
+                && prev != &part
+            {
+                m.remove(prev);
+            }
             m.insert(part.clone(), (done as f64 / total.max(1) as f64).clamp(0., 1.) as f32);
         }
         self.0 = Some(part);
@@ -897,99 +1359,54 @@ pub fn seen(v: &Value) -> Seen {
     }
 }
 
-/// The name a link's download is shown under before the server has said (the URL's last part, or the magnet's name).
-pub fn label_of(url: &str) -> String {
-    if url.starts_with("magnet:") {
-        if let Some(dn) = url.split(['?', '&']).find_map(|kv| kv.strip_prefix("dn=")) {
-            return dn.replace('+', " ");
-        }
-        return "magnet".into();
-    }
-    let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    no_query.rsplit('/').find(|s| !s.is_empty()).unwrap_or(url).to_string()
-}
-
-/// Whether a text is a link HyperDownload takes (http, https, magnet).
-pub fn is_link(text: &str) -> bool {
-    let t = text.trim().to_ascii_lowercase();
-    (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("magnet:?")) && !t.contains(char::is_whitespace)
-}
-
-/// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
-/// A torrent's file list, sent from the download's thread to the window to be chosen from: its name, the files (path, bytes), the
-/// ones suggested, and where the answer goes (`None`: cancelled).
-type Ask = (String, Vec<(String, u64)>, Vec<usize>, std::sync::mpsc::Sender<Option<Vec<usize>>>);
-
-/// Shows the torrent's files as a folder tree with check boxes over a main window (the one in front when it is one); "İndir" sends
-/// the ticked ones (`torrent_choice`). Without a main window the suggested files are taken.
-fn ask_files(name: String, files: Vec<(String, u64)>, suggested: Vec<usize>, reply: std::sync::mpsc::Sender<Option<Vec<usize>>>, cx: &mut gpui::App) {
-    let mains = crate::workspace::main_windows(cx);
-    // (only a main window paints the choice: one in front that is Settings or DirectLook would leave the download waiting)
-    let win = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.first().copied());
-    let Some(win) = win else {
-        let _ = reply.send(Some(suggested));
-        return;
+fn percent_decode_utf8(s: &str) -> String {
+    let hex = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
     };
-    let fallback = reply.clone();
-    let shown = win.update(cx, move |_, window, cx| crate::torrent_choice::open(name, files, suggested, reply, window, cx));
-    if shown.is_err() {
-        let _ = fallback.send(None);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
     }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
 }
 
-/// What is downloaded: a link (http, https, magnet) or a `.torrent` file.
-#[derive(Clone, Debug)]
-pub enum Source {
-    Link(String),
-    TorrentFile(PathBuf),
-    /// A download HyperDownload already has (one the browser extension handed it), by its GID.
-    Follow(String),
+/// Normalizes a path for case-insensitive root equality checks on Windows.
+pub(crate) fn norm_root_key(p: &Path) -> String {
+    p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase()
 }
 
-/// Where a finished download came from, kept for the Downloads page's tooltip. A download the browser extension handed over is
-/// followed by its GID, so its address is the one the add-on's status names; the GID itself was kept before, and the tooltip
-/// showed `0000000000000006` (hyperdownload issue 8). Pure.
-fn history_source(source: &Source, url: &str, status: &Value) -> String {
-    match source {
-        Source::Follow(_) => status.pointer("/files/0/uris/0/uri").and_then(Value::as_str).unwrap_or_default().to_string(),
-        _ => url.to_string(),
+/// Collects root download directories (system Downloads, configured default, and category folders)
+/// that must never be recorded as a torrent's own folder path in Finished history.
+pub(crate) fn excluded_torrent_roots(extra_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(d) = dirs::download_dir() {
+        roots.push(d);
     }
-}
-
-/// Standard base64 (with padding), as aria2's `addTorrent` takes the torrent file.
-pub fn base64(data: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
-        out.push(T[(n >> 18) as usize & 63] as char);
-        out.push(T[(n >> 12) as usize & 63] as char);
-        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    if let Some(d) = extra_dir {
+        roots.push(d.to_path_buf());
+    } else if let Some(d) = download_folder(&crate::settings::Settings::load_readonly().unwrap_or_default()) {
+        roots.push(d);
     }
-    out
-}
-
-/// A link pasted into a folder (Ctrl+V with a link and no files on the clipboard): asks whether to download it there.
-pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
-    use crate::prompt::{Button, Kind};
-    let Some(win) = cx.active_window() else { return };
-    let _ = win.update(cx, move |_, window, cx| {
-        crate::prompt::show(
-            crate::t!("Bağlantı bu klasöre indirilsin mi?"),
-            Some(url.clone()),
-            None,
-            vec![
-                Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
-                    download(url.clone(), dir.clone(), cx);
-                    Ok(())
-                }),
-                Button::cancel(),
-            ],
-            window,
-            cx,
-        );
-    });
+    for cat in crate::hd_categories::load().categories {
+        if let Some(f) = cat.folder {
+            roots.push(f);
+        }
+    }
+    roots
 }
 
 /// CON, NUL, COM1 and the like: no file can have such a name.
@@ -999,6 +1416,143 @@ fn is_windows_reserved_device_name(name: &str) -> bool {
         || (first.len() == 4
             && (first.starts_with("COM") || first.starts_with("LPT"))
             && first.as_bytes()[3].is_ascii_digit())
+}
+
+/// Replaces Windows-disallowed filename characters (`<>:"/\|?*`) and control chars with `_` for torrent display titles
+/// so torrents whose info name contains `:` or `?` still resolve to their on-disk folder cleanly.
+pub(crate) fn sanitize_filename_component(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches(['.', ' ']).to_string();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        None
+    } else if is_windows_reserved_device_name(&trimmed) {
+        Some(format!("_{trimmed}"))
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Resolves the actual on-disk path and display name for a completed/seeding torrent from its status JSON.
+/// Handles partial single-file downloads from a multi-file torrent, wrapped root folders, dedicated subfolders,
+/// and flat multi-file torrents saved directly inside Downloads (never returning Downloads itself).
+pub(crate) fn resolve_torrent_place(
+    v: &Value,
+    fallback_path: Option<&PathBuf>,
+    excluded_roots: &[PathBuf],
+) -> Option<(PathBuf, String)> {
+    let tdir = v.get("dir").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)?;
+    let tname = v.pointer("/bittorrent/info/name").and_then(Value::as_str).and_then(sanitize_filename_component);
+
+    let mut selected: Vec<(Vec<String>, PathBuf)> = Vec::new();
+    if let Some(arr) = v.get("files").and_then(Value::as_array) {
+        for f in arr {
+            let is_sel = f.get("selected").and_then(Value::as_str).is_none_or(|s| s != "false");
+            if !is_sel {
+                continue;
+            }
+            let Some(raw) = f.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let mut segs: Vec<String> = Vec::new();
+            let mut ok = true;
+            for part in raw.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                match safe_filename_component(part) {
+                    Some(clean) => segs.push(clean),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || segs.is_empty() {
+                continue;
+            }
+            let mut full = tdir.clone();
+            for s in &segs {
+                full.push(s);
+            }
+            selected.push((segs, full));
+        }
+    }
+
+    if selected.len() == 1 {
+        let (segs, full) = selected.pop()?;
+        let name = segs.last().cloned().or(tname).unwrap_or_default();
+        return Some((full, name));
+    }
+
+    let is_excluded_path = |p: &Path| {
+        let k = norm_root_key(p);
+        if excluded_roots.iter().any(|r| norm_root_key(r) == k) {
+            return true;
+        }
+        std::fs::canonicalize(p).ok().is_some_and(|c| {
+            let cs = c.to_string_lossy();
+            let ck = cs.strip_prefix(r"\\?\").unwrap_or(&cs).replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+            excluded_roots.iter().any(|r| norm_root_key(r) == ck)
+        })
+    };
+
+    if selected.len() > 1 {
+        if let Some(ref n) = tname {
+            let all_under_n = selected.iter().all(|(segs, _)| segs.len() >= 2 && segs[0].eq_ignore_ascii_case(n));
+            if all_under_n {
+                let wrapped = tdir.join(n);
+                if wrapped.exists() && !is_excluded_path(&wrapped) {
+                    return Some((wrapped, n.clone()));
+                }
+            }
+        }
+        let first_seg = selected[0].0[0].clone();
+        let all_wrapped = selected.iter().all(|(segs, _)| segs.len() >= 2 && segs[0].eq_ignore_ascii_case(&first_seg));
+        if all_wrapped {
+            let wrapped = tdir.join(&first_seg);
+            if wrapped.exists() && !is_excluded_path(&wrapped) {
+                return Some((wrapped, tname.unwrap_or(first_seg)));
+            }
+        }
+        let is_excluded_root = is_excluded_path(&tdir);
+        let tdir_fname = tdir.file_name().map(|n| n.to_string_lossy().into_owned());
+        if !is_excluded_root && tdir.parent().is_some() && tdir_fname.is_some() && tdir.exists() {
+            return Some((tdir, tname.or(tdir_fname).unwrap_or_default()));
+        }
+        if let Some((segs, full)) = selected.into_iter().find(|(_, p)| p.exists()) {
+            let name = tname.or_else(|| segs.last().cloned()).unwrap_or_default();
+            return Some((full, name));
+        }
+    }
+
+    if let Some(ref n) = tname {
+        let joined = tdir.join(n);
+        if joined.exists() {
+            return Some((joined, n.clone()));
+        }
+    }
+    if let Some(fb) = fallback_path.filter(|p| p.exists()) {
+        let name = tname.or_else(|| fb.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        return Some((fb.clone(), name));
+    }
+    if let Some(ref n) = tname {
+        let tdir_matches = tdir.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(n));
+        if tdir_matches && tdir.exists() {
+            return Some((tdir, n.clone()));
+        }
+        return Some((tdir.join(n), n.clone()));
+    }
+    fallback_path.map(|fb| {
+        let name = fb.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        (fb.clone(), name)
+    })
 }
 
 /// Extracts a single safe Windows filename component (rejecting `/`, `\`, `:`, `..`, `.`, trailing dots/spaces,
@@ -1020,6 +1574,129 @@ pub(crate) fn safe_filename_component(raw: &str) -> Option<String> {
         (Some(Component::Normal(_)), None) => Some(s.to_string()),
         _ => None,
     }
+}
+
+/// The name a link's download is shown under before the server has said (the URL's last part, percent-decoded, or the magnet's name).
+pub fn label_of(url: &str) -> String {
+    if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) {
+        if let Some(dn) = url.split(['?', '&']).find_map(|kv| kv.strip_prefix("dn=")) {
+            let decoded = percent_decode_utf8(&dn.replace('+', " "));
+            if let Some(clean) = safe_filename_component(&decoded) {
+                return clean;
+            }
+        }
+        return "magnet".into();
+    }
+    let no_query = url.split(['?', '#']).next().unwrap_or(url);
+    no_query
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .map(percent_decode_utf8)
+        .and_then(|d| safe_filename_component(&d))
+        .unwrap_or_else(|| "download".to_string())
+}
+
+/// Whether a text is a link HyperDownload takes (http, https, magnet).
+pub fn is_link(text: &str) -> bool {
+    let t = text.trim().to_ascii_lowercase();
+    (t.starts_with("http://") || t.starts_with("https://") || t.starts_with("magnet:?")) && !t.contains(char::is_whitespace)
+}
+
+/// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
+/// A torrent's file list, sent from the download's thread to the window to be chosen from: its name, destination folder,
+/// the files (path, bytes), the ones suggested, and where the answer goes (`None`: cancelled).
+type Ask = (String, PathBuf, Vec<(String, u64)>, Vec<usize>, Option<String>, std::sync::mpsc::Sender<Option<(Vec<usize>, Option<String>, PathBuf)>>);
+
+/// Shows the torrent's files as a folder tree with check boxes over a main window (the one in front when it is one); "İndir" sends
+/// the ticked ones (`torrent_choice`). Without a main window the suggested files are taken.
+fn choose_files(
+    name: String,
+    dir: PathBuf,
+    files: Vec<(String, u64)>,
+    suggested: Vec<usize>,
+    category: Option<String>,
+    reply: std::sync::mpsc::Sender<Option<(Vec<usize>, Option<String>, PathBuf)>>,
+    cx: &mut gpui::App,
+) {
+    let mains = crate::workspace::main_windows(cx);
+    // (only a main window paints the choice: one in front that is Settings or DirectLook would leave the download waiting)
+    let win = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.first().copied());
+    let Some(win) = win else {
+        let _ = reply.send(Some((suggested, category, dir)));
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = reply.send(rx.recv().ok().flatten().map(|chosen| (chosen, category, dir)));
+    });
+    // (a window that is gone drops the sender: "cancelled")
+    let _ = win.update(cx, move |_, window, cx| crate::torrent_choice::open(name, files, suggested, tx, window, cx));
+}
+
+/// What is downloaded: a link (http, https, magnet) or a `.torrent` file.
+#[derive(Clone, Debug)]
+pub enum Source {
+    Link(String),
+    TorrentFile(PathBuf),
+    /// A download HyperDownload already has (one the browser extension handed it), by its GID.
+    Follow(String),
+}
+
+/// Where a finished download came from, kept for the Downloads page's tooltip. A download the browser extension handed over is
+/// followed by its GID, so its address is the one the add-on's status names; the GID itself was kept before, and the tooltip
+/// showed `0000000000000006` (hyperdownload issue 8). Pure.
+fn history_source(source: &Source, url: &str, status: &Value) -> String {
+    let raw = match source {
+        Source::Follow(_) => status.pointer("/files/0/uris/0/uri").and_then(Value::as_str).unwrap_or_default().to_string(),
+        _ => url.to_string(),
+    };
+    if status.get("hdKind").and_then(Value::as_str) == Some("torrent")
+        && (raw.is_empty() || (!is_link(&raw) && !Path::new(&raw).is_file()))
+        && let Some(hash) = status.get("infoHash").and_then(Value::as_str).filter(|h| !h.is_empty())
+    {
+        return format!("magnet:?xt=urn:btih:{hash}");
+    }
+    raw
+}
+
+/// Standard base64 (with padding), as aria2's `addTorrent` takes the torrent file.
+pub fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
+    use crate::prompt::{Button, Kind};
+    let Some(win) = cx.active_window() else { return };
+    let _ = win.update(cx, move |_, window, cx| {
+        crate::prompt::show(
+            crate::t!("Bağlantı bu klasöre indirilsin mi?"),
+            Some(url.clone()),
+            None,
+            vec![
+                Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
+                    download(url.clone(), dir.clone(), cx);
+                    Ok(())
+                }),
+                Button::cancel(),
+            ],
+            window,
+            cx,
+        );
+    });
+}
+
+/// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
+pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
+    download_checked(url, None, dir, cx)
 }
 
 fn bencode_read_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
@@ -1203,6 +1880,18 @@ pub(crate) fn torrent_file_list(data: &[u8]) -> Option<(String, Vec<(String, u64
     None
 }
 
+/// Downloads `url` into `dir`, optionally verifying `sha256` after completion.
+/// Auto-assigns a category when `url` matches a category URL/site rule.
+pub fn download_checked(url: String, sha256: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
+    let cat = crate::hd_categories::load_arc().match_url_with_reason(&url).map(|(c, _)| c.id.clone());
+    download_checked_with_category(url, sha256, cat, dir, cx);
+}
+
+/// Downloads `url` into `dir`, tagging it with `category_id` and optionally verifying `sha256`.
+pub fn download_checked_with_category(url: String, sha256: Option<String>, category_id: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
+    download_source_with_hash_and_category(Source::Link(url), sha256, category_id, dir, cx);
+}
+
 /// Reads `HostUrl=` and `ReferrerUrl=` from a downloaded `.torrent` file's NTFS `:Zone.Identifier` stream.
 #[cfg(windows)]
 fn read_zone_identifier_urls(path: &Path) -> Vec<String> {
@@ -1331,18 +2020,6 @@ fn torrent_bencode_urls(data: &[u8]) -> Vec<String> {
     out
 }
 
-/// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
-pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
-    // (its category by the link: the folder was chosen by hand and stays)
-    let category = category_of_link(&crate::hd_categories::load_arc(), &url).map(|c| c.id.clone());
-    download_checked_with_category(url, None, category, dir, cx)
-}
-
-/// Downloads `url` into `dir`, tagging it with `category_id` and optionally verifying `sha256`.
-pub fn download_checked_with_category(url: String, sha256: Option<String>, category_id: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
-    download_tagged(Source::Link(url), sha256, category_id, dir, cx);
-}
-
 /// Downloads a `.torrent` file: into the folder of the category that fits where it came from, its name, or its largest file.
 pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
     let look = file.clone();
@@ -1350,7 +2027,7 @@ pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
         let cat = cx.background_executor().spawn(async move { category_of_torrent(&look) }).await;
         cx.update(|cx| {
             let to = cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
-            download_tagged(Source::TorrentFile(file), None, cat.map(|c| c.id), to, cx);
+            download_source_with_hash_and_category(Source::TorrentFile(file), None, cat.map(|c| c.id), to, cx);
         });
     })
     .detach();
@@ -1371,11 +2048,71 @@ fn category_of_torrent(file: &Path) -> Option<crate::hd_categories::Category> {
 }
 
 pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
-    download_tagged(source, None, None, dir, cx)
+    download_source_with_hash_and_category(source, None, None, dir, cx)
 }
 
-/// [`download_source`] in a category (`hd_categories`), which the finished file keeps, and checked against `sha256` when there is one.
-fn download_tagged(source: Source, sha256: Option<String>, category: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
+/// Re-adds a previously downloaded torrent to HyperDownload without prompting so it verifies existing files and resumes seeding.
+pub fn resume_seeding(source: String, dir: PathBuf, category: Option<String>, cx: &mut gpui::App) {
+    resume_seeding_with_files(source, dir, category, None, cx);
+}
+
+/// Re-adds a previously downloaded torrent directly via RPC (without creating a fake Status Center card or clobbering `finished_ms`).
+pub fn resume_seeding_with_files(
+    source: String,
+    dir: PathBuf,
+    category: Option<String>,
+    preselected_files: Option<Vec<usize>>,
+    cx: &mut gpui::App,
+) {
+    let s = source.trim().to_string();
+    if s.is_empty() {
+        return;
+    }
+    let link = is_link(&s);
+    if !link && !Path::new(&s).is_file() {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            let Ok(rpc) = connect() else { return };
+            let mut options = json!({
+                "dir": dir.display().to_string(),
+                "hd-ask-files": "false",
+            });
+            if let Some(ref pre) = preselected_files
+                && !pre.is_empty()
+            {
+                let sel = pre.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",");
+                options["select-file"] = json!(sel);
+            }
+            let res = if link {
+                rpc.call("aria2.addUri", vec![json!([s]), options])
+            } else {
+                match std::fs::read(&s) {
+                    Ok(bytes) => rpc.call("aria2.addTorrent", vec![json!(base64(&bytes)), json!([]), options]),
+                    Err(_) => return,
+                }
+            };
+            if let Ok(v) = res
+                && let Some(gid) = v.as_str()
+                && !gid.is_empty()
+                && let Some(ref cat_id) = category
+            {
+                crate::hd_categories::assign_gid(gid, Some(cat_id));
+            }
+        })
+        .detach();
+}
+
+fn download_source_with_hash_and_category(source: Source, sha256: Option<String>, initial_category: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
+    let initial_follow = if let Source::Follow(ref g) = source {
+        if !try_claim_follow(g) {
+            return;
+        }
+        Some(g.clone())
+    } else {
+        None
+    };
     let label = match &source {
         Source::Link(u) => label_of(u),
         Source::TorrentFile(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -1387,7 +2124,7 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
         Source::Follow(g) => g.clone(),
     };
     let title = format!("{} {}", crate::t!("İndiriliyor:"), label);
-    let shown_dir = dir.clone();
+    let follow_guard = FollowGuard(initial_follow);
     // a torrent's file list is chosen in a window: the download's thread asks the window through this
     let (ask_tx, mut ask_rx) = futures::channel::mpsc::unbounded::<Ask>();
     // a video of a torrent can be watched while it downloads: the card gets an "İzle" button (its id is known once it is made)
@@ -1398,34 +2135,56 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
         cx.spawn(async move |cx| {
             use futures::StreamExt;
             while let Some((path, live, file)) = watch_rx.next().await {
-                let id = card.load(std::sync::atomic::Ordering::Relaxed);
-                let _ = cx.update(|cx| {
-                    let p = path.clone();
-                    let run: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |cx| watch(&live, file, p.clone(), cx));
-                    crate::status_center::set_live_action(cx, id, (crate::t!("İzle").to_string(), run));
-                });
+                let mut id = card.load(std::sync::atomic::Ordering::Acquire);
+                for _ in 0..10 {
+                    if id != 0 {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
+                    id = card.load(std::sync::atomic::Ordering::Acquire);
+                }
+                if id != 0 {
+                    let _ = cx.update(|cx| {
+                        let p = path.clone();
+                        let run: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(move |cx| watch(&live, file, p.clone(), cx));
+                        crate::status_center::set_live_action(cx, id, (crate::t!("İzle").to_string(), run));
+                    });
+                }
             }
         })
         .detach();
     }
     cx.spawn(async move |cx| {
         use futures::StreamExt;
-        while let Some((name, files, suggested, reply)) = ask_rx.next().await {
-            let _ = cx.update(|cx| ask_files(name, files, suggested, reply, cx));
+        while let Some((name, tdir, files, suggested, initial_cat, reply)) = ask_rx.next().await {
+            let _ = cx.update(|cx| choose_files(name, tdir, files, suggested, initial_cat, reply, cx));
         }
     })
     .detach();
-    let card_of_thread = card.clone();
-    // the finished file and its category, for `maybe_auto_extract`
-    let unpack: Arc<std::sync::Mutex<Option<(PathBuf, bool, Option<String>)>>> = Arc::default();
-    let unpack_thread = unpack.clone();
     // (read here, on the interface thread: the download's own thread has no settings of its own)
     let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
+    let card_of_thread = card.clone();
+    let was_duplicate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dup_flag = was_duplicate.clone();
+    let extract_slot: Arc<std::sync::Mutex<Option<(PathBuf, bool, Option<String>)>>> = Arc::new(std::sync::Mutex::new(None));
+    let extract_slot_thread = extract_slot.clone();
+    let card_on_done = card.clone();
     let id = crate::status_center::start_with_id(
         cx,
         title,
         move |t: Arc<rf_win::fileops::Tracker>| {
             let card = card_of_thread;
+            struct ShapeGuard(Arc<std::sync::atomic::AtomicU64>);
+            impl Drop for ShapeGuard {
+                fn drop(&mut self) {
+                    let id = self.0.load(std::sync::atomic::Ordering::Relaxed);
+                    if id != 0 {
+                        crate::downloads_view::set_shape(id, None);
+                    }
+                }
+            }
+            let _shape_guard = ShapeGuard(card.clone());
+            let mut follow_guard = follow_guard;
             let mut rpc = match connect() {
                 Ok(r) => r,
                 Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
@@ -1439,40 +2198,50 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
                 Source::Link(u) => rpc.call("aria2.addUri", vec![json!([u]), options]),
                 Source::TorrentFile(p) => {
                     let bytes = std::fs::read(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
+                    room_for_torrent(&bytes, None, &dir)?;
                     rpc.call("aria2.addTorrent", vec![json!(base64(&bytes)), json!([]), options])
                 }
                 Source::Follow(g) => Ok(json!(g)),
             }
             .map_err(anyhow::Error::msg)?;
             let gid = gid.as_str().unwrap_or_default().to_string();
-            // (a magnet, or a torrent whose files were chosen, runs under another GID later: its category goes with it)
-            let mut tagged = gid.clone();
-            if let Some(id) = &category {
-                crate::hd_categories::assign_gid(&gid, Some(id));
+            if !follow_guard.claim(&gid) {
+                // Another Status Center card is already tracking this exact GID: silently drop the duplicate card.
+                dup_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(false);
             }
+            if let Some(ref cat_id) = initial_category {
+                crate::hd_categories::assign_gid(&gid, Some(cat_id));
+            }
+            let mut tracked_gid = gid.clone();
+            let mut active_category = initial_category.clone();
             let mut paused = false;
             let mut asked = false;
             let mut offered = false;
-            let mut told_start = false;
+            // (one that had begun before this card, at rustyfiles' start, is not announced as a new one; `None` until it is looked at)
+            let mut told_start: Option<bool> = None;
             let mut watch_path: Option<(PathBuf, String, usize)> = None;
+            let mut last_title = String::new();
+            let mut last_shape: Option<Option<crate::downloads_view::Shape>> = None;
+            let mut last_progress: (u64, u64, String, Option<String>) = (u64::MAX, u64::MAX, String::new(), None);
             let mut mark = PartMark(None);
             // since when the add-on has not answered
             let mut silent: Option<Instant> = None;
+            let loop_started = Instant::now();
             loop {
-                std::thread::sleep(Duration::from_millis(300));
                 if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = rpc.call("aria2.remove", vec![json!(gid)]);
-                    let _ = rpc.call("aria2.removeDownloadResult", vec![json!(gid)]);
+                    let _ = rpc.call("aria2.remove", vec![json!(tracked_gid)]);
+                    let _ = rpc.call("aria2.removeDownloadResult", vec![json!(tracked_gid)]);
                     return Ok(false);
                 }
                 let want_pause = t.paused.load(std::sync::atomic::Ordering::Relaxed);
                 if want_pause != paused {
                     // (asked again the next time round when it did not get through)
-                    if rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(gid)]).is_ok() {
+                    if rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(tracked_gid)]).is_ok() {
                         paused = want_pause;
                     }
                 }
-                let v = match rpc.call("aria2.tellStatus", vec![json!(gid)]) {
+                let v = match rpc.call("aria2.tellStatus", vec![json!(tracked_gid)]) {
                     Ok(v) => v,
                     // taken off its list elsewhere (its own window, another rustyfiles): nothing left to follow
                     Err(e) if e == "no such download" => return Ok(false),
@@ -1486,14 +2255,19 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
                             }
                             silent = None;
                         }
+                        std::thread::sleep(Duration::from_millis(300));
                         continue;
                     }
                 };
                 silent = None;
                 let s = seen(&v);
-                if let Some(live) = v.get("gid").and_then(Value::as_str).filter(|g| !g.is_empty() && *g != tagged) {
-                    crate::hd_categories::rename_gid(&tagged, live);
-                    tagged = live.to_string();
+                if let Some(live) = v.get("gid").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != tracked_gid.as_str()) {
+                    if !follow_guard.claim(live) {
+                        dup_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return Ok(false);
+                    }
+                    crate::hd_categories::rename_gid(&tracked_gid, live);
+                    tracked_gid = live.to_string();
                 }
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the card shows this same speed as the Downloads page (issue 5687)
@@ -1506,37 +2280,60 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
                 let card_id = card.load(std::sync::atomic::Ordering::Relaxed);
                 if card_id != 0 {
                     let shape = (s.status == "active" || s.status == "paused").then(|| crate::downloads_view::shape_of(&v));
-                    crate::downloads_view::set_shape(card_id, shape);
+                    if last_shape.as_ref() != Some(&shape) {
+                        crate::downloads_view::set_shape(card_id, shape.clone());
+                        last_shape = Some(shape);
+                    }
                 }
-                let name = s
+                let raw_name = s
                     .path
                     .as_ref()
                     .filter(|_| v.get("hdKind").and_then(Value::as_str) != Some("torrent"))
                     .and_then(|p| p.file_name())
                     .map(|n| n.to_string_lossy().into_owned())
                     .or_else(|| v.pointer("/bittorrent/info/name").and_then(Value::as_str).map(str::to_string));
+                // Replace the initial "from the browser" label with the real file/torrent name as soon as it is known.
+                if let Some(real) = raw_name.as_deref().filter(|n| !n.is_empty())
+                    && real != last_title
+                {
+                    last_title = real.to_string();
+                    if let Some(retitle) = &t.retitle {
+                        retitle(format!("{} {real}", crate::t!("İndiriliyor:")));
+                    }
+                }
                 // a magnet still getting its file list says so, instead of standing at 0 with nothing going on
                 let name = if crate::downloads_view::is_searching(&v) {
-                    Some(match name {
+                    Some(match raw_name {
                         Some(n) if !n.is_empty() => format!("{n} · {}", crate::t!("Eşler aranıyor…")),
                         _ => crate::t!("Eşler aranıyor…").to_string(),
                     })
+                } else if v.get("hdReconnecting").and_then(Value::as_bool) == Some(true) {
+                    let label = crate::t!("Yeniden bağlanıyor…").to_string();
+                    Some(match raw_name {
+                        Some(n) if !n.is_empty() => format!("{n} · {label}"),
+                        _ => label,
+                    })
                 } else {
-                    name
+                    raw_name
                 };
-                (t.on_progress)(1, 0, name);
+                if last_progress.0 != s.done || last_progress.1 != s.total || last_progress.2 != s.status || last_progress.3 != name {
+                    last_progress = (s.done, s.total, s.status.clone(), name.clone());
+                    (t.on_progress)(1, 0, name);
+                }
                 // a torrent whose file list waits for the user's choice
                 if s.status == "waiting" && v.get("hdChoice").and_then(Value::as_bool) == Some(true) && !asked {
-                    asked = true;
                     let choices = rpc.call("hd.choices", vec![]).unwrap_or(Value::Null);
-                    let mine = choices.as_array().and_then(|a| a.iter().find(|c| c.get("gid").and_then(Value::as_str) == Some(gid.as_str()))).cloned();
+                    let mine = choices.as_array().and_then(|a| a.iter().find(|c| c.get("gid").and_then(Value::as_str) == Some(tracked_gid.as_str()))).cloned();
                     if let Some(c) = mine {
+                        asked = true;
                         let n = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                         let files: Vec<(String, u64)> = c["files"].as_array().map(|a| a.iter().map(|f| (f["path"].as_str().unwrap_or_default().to_string(), n(&f["length"]))).collect()).unwrap_or_default();
-                        let suggested: Vec<usize> = c["suggested"].as_array().map(|a| a.iter().map(|i| n(i) as usize).filter(|i| *i > 0).map(|i| i - 1).collect()).unwrap_or_default();
+                        let suggested: Vec<usize> = (0..files.len()).collect();
                         let (tx, rx) = std::sync::mpsc::channel();
                         let name = c["name"].as_str().unwrap_or_default().to_string();
-                        let _ = ask_tx.unbounded_send((name, files, suggested, tx));
+                        let tdir = v.get("dir").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| dir.clone());
+                        let cur_cat = crate::hd_categories::for_gid(&tracked_gid).or_else(|| active_category.clone());
+                        let _ = ask_tx.unbounded_send((name, tdir, files, suggested, cur_cat, tx));
                         let answer = loop {
                             if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                 break None;
@@ -1548,22 +2345,28 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
                             }
                         };
                         match answer {
-                            Some(files) => {
+                            Some((files, chosen_cat, chosen_dir)) => {
+                                active_category = chosen_cat.clone();
+                                crate::hd_categories::assign_gid(&tracked_gid, chosen_cat.as_deref());
                                 let list: Vec<Value> = files.iter().map(|i| json!((i + 1).to_string())).collect();
-                                rpc.call("hd.choose", vec![json!(gid), json!(list)]).map_err(anyhow::Error::msg)?;
+                                rpc.call("hd.choose", vec![json!(tracked_gid), json!(list), json!({ "dir": chosen_dir.display().to_string() })]).map_err(anyhow::Error::msg)?;
                             }
                             None => {
-                                let _ = rpc.call("aria2.remove", vec![json!(gid)]);
+                                let _ = rpc.call("aria2.remove", vec![json!(tracked_gid)]);
                                 return Ok(false);
                             }
                         }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(400));
                     }
                     continue;
                 }
                 // a torrent's video: offered for watching while it downloads (from the add-on's local stream)
                 if !offered && s.status == "active" && v.get("hdKind").and_then(Value::as_str) == Some("torrent") {
                     let main = v.get("hdMainFile").and_then(Value::as_str).and_then(|m| m.parse::<usize>().ok());
-                    let file = main.and_then(|m| v["files"].as_array().and_then(|f| f.get(m - 1)).and_then(|f| f["path"].as_str()).map(str::to_string));
+                    let file = main
+                        .and_then(|m| m.checked_sub(1))
+                        .and_then(|idx| v["files"].as_array().and_then(|f| f.get(idx)).and_then(|f| f["path"].as_str()).map(str::to_string));
                     // (a magnet, or a torrent whose files were chosen, gets a GID of its own once it runs: `tellStatus` names it and
                     // `hd.streamUrl` takes only that one; with the GID it was added under it said "only a torrent's files stream" and
                     // Watch never came. Seen on the Mac with HyperDownload 0.2.0, the add-on's rpc.rs works the same way here.)
@@ -1574,34 +2377,53 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
                         && let Some(url) = url.as_str()
                     {
                         let name = Path::new(&file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let _ = watch_tx.unbounded_send((crate::look::stream::path(url, &name), live.to_string(), m));
+                        let place = (crate::look::stream::path(url, &name), live.to_string(), m);
+                        let _ = watch_tx.unbounded_send(place.clone());
+                        watch_path = Some(place);
                         offered = true;
-                        watch_path = Some((crate::look::stream::path(url, &name), live.to_string(), m));
                     }
                 }
+                let seeding = v.get("hdSeeding").and_then(Value::as_bool) == Some(true);
                 // a torrent says it started, once, as a Windows notification (with Watch when its main file plays)
-                if notices && !told_start && s.status == "active" && v.get("hdKind").and_then(Value::as_str) == Some("torrent") && !crate::downloads_view::is_searching(&v) {
-                    told_start = true;
+                let begun = *told_start.get_or_insert(matches!(source, Source::Follow(_)) && s.done > 0);
+                if notices && !begun && !seeding && s.status == "active" && v.get("hdKind").and_then(Value::as_str) == Some("torrent") && !crate::downloads_view::is_searching(&v) {
+                    told_start = Some(true);
                     let tname = v.get("hdTitle").and_then(Value::as_str).filter(|n| !n.is_empty()).or_else(|| v.pointer("/bittorrent/info/name").and_then(Value::as_str)).unwrap_or_default().to_string();
                     torrent_notice(&gid, crate::t!("Torrent indiriliyor"), &tname, watch_path.clone(), None);
                 }
-                match s.status.as_str() {
-                    "complete" => {
-                        // the Downloads page's "Finished" list (the add-on forgets it once its result is taken)
+                match (s.status.as_str(), seeding) {
+                    ("complete", _) | (_, true) => {
+                        // the Downloads page's "Finished" list (only clear non-seeding entries from the add-on so seeding continues)
                         let torrent = v.get("hdKind").and_then(Value::as_str) == Some("torrent");
-                        let tname = v.pointer("/bittorrent/info/name").and_then(Value::as_str).map(str::to_string);
-                        let tdir = v.get("dir").and_then(Value::as_str).map(PathBuf::from);
-                        let place = match (torrent, &tname, &tdir) {
-                            (true, Some(n), Some(d)) => Some(d.join(n)),
-                            _ => s.path.clone(),
+                        let resolved = if torrent {
+                            let roots = excluded_torrent_roots(Some(&dir));
+                            resolve_torrent_place(&v, s.path.as_ref(), &roots)
+                        } else {
+                            s.path.as_ref().map(|p| {
+                                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                (p.clone(), name)
+                            })
                         };
-                        if notices && torrent && let Some(place) = &place {
-                            torrent_notice(&gid, crate::t!("Torrent indirildi"), tname.as_deref().unwrap_or_default(), None, Some(place.clone()));
-                        }
-                        if let Some(place) = place {
-                            let filed = crate::hd_categories::carry_gid_to_path(&tagged, &place).or_else(|| category.clone());
-                            *unpack_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some((place.clone(), torrent, filed));
-                            let name = if torrent { tname.unwrap_or_default() } else { place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
+                        if let Some((place, name)) = resolved {
+                            if notices && torrent {
+                                torrent_notice(&gid, crate::t!("Torrent indirildi"), &name, None, Some(place.clone()));
+                            }
+                            let category = if seeding {
+                                if let Some(ref cid) = active_category
+                                    && crate::hd_categories::for_gid(&tracked_gid).is_none()
+                                {
+                                    crate::hd_categories::assign_gid(&tracked_gid, Some(cid));
+                                }
+                                crate::hd_categories::copy_gid_to_path(&tracked_gid, &place)
+                                    .or_else(|| (tracked_gid != gid).then(|| crate::hd_categories::copy_gid_to_path(&gid, &place)).flatten())
+                                    .or_else(|| active_category.clone())
+                            } else {
+                                crate::hd_categories::carry_gid_to_path(&tracked_gid, &place)
+                                    .or_else(|| (tracked_gid != gid).then(|| crate::hd_categories::carry_gid_to_path(&gid, &place)).flatten())
+                                    .or_else(|| active_category.clone())
+                            };
+                            let extract_cat = category;
+                            let extract_place = place.clone();
                             crate::hd_history::record(crate::hd_history::Entry {
                                 name,
                                 path: place,
@@ -1610,29 +2432,44 @@ fn download_tagged(source: Source, sha256: Option<String>, category: Option<Stri
                                 torrent,
                                 finished_ms: crate::hd_history::now_ms(),
                             });
+                            *extract_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some((extract_place, torrent, extract_cat));
                         }
-                        let _ = rpc.call("aria2.removeDownloadResult", vec![json!(gid)]);
+                        if !seeding {
+                            let _ = rpc.call("aria2.removeDownloadResult", vec![json!(tracked_gid)]);
+                        }
                         if let Some(p) = s.path {
-                            t.results.lock().unwrap().push((PathBuf::from(&url), p));
+                            t.results.lock().unwrap_or_else(|e| e.into_inner()).push((PathBuf::from(&url), p));
                         }
                         (t.on_progress)(1, 1, None);
                         return Ok(true);
                     }
-                    "error" => anyhow::bail!("{}", s.error),
-                    "removed" => return Ok(false),
+                    ("error", _) => anyhow::bail!("{}", s.error),
+                    ("removed", _) => return Ok(false),
                     _ => {}
                 }
+                let wait_ms = if last_progress.2.is_empty() || last_progress.2 == "waiting" {
+                    if loop_started.elapsed() < Duration::from_secs(5) { 50 } else { 150 }
+                } else {
+                    600
+                };
+                std::thread::sleep(Duration::from_millis(wait_ms));
             }
         },
-        Some(Box::new(move |_ok, cx| {
-            // (the folder the file came into shows it at once: it is watched, as after a copy)
-            let _ = &shown_dir;
-            if let Some((place, torrent, filed)) = unpack.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                maybe_auto_extract(place, torrent, filed, cx);
+        Some(Box::new(move |ok, cx| {
+            if was_duplicate.load(std::sync::atomic::Ordering::Relaxed) {
+                let cid = card_on_done.load(std::sync::atomic::Ordering::Relaxed);
+                if cid != 0 {
+                    crate::status_center::remove(cx, cid);
+                }
+            }
+            if ok
+                && let Some((place, is_torrent, cat)) = extract_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+            {
+                maybe_auto_extract(place, is_torrent, cat, cx);
             }
         })),
     );
-    card.store(id, std::sync::atomic::Ordering::Relaxed);
+    card.store(id, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(test)]
@@ -1691,6 +2528,9 @@ mod tests {
         assert_eq!(host["downloads"], json!("chosen-folder"));
         assert_eq!(host["data"], json!("data-folder"));
         assert_eq!(host["rustyfiles"], json!("rustyfiles.exe"));
+        // the add-on lets rustyfiles look at every download first, also when nothing is asked: a category may have its own folder
+        let host = host_file(&s, data, None);
+        assert_eq!((&host["askFirst"], &host["opensLinks"]), (&json!(true), &json!(true)));
         // none chosen: Windows' Downloads folder (or the data folder where Windows names none), never an empty text
         s.hd_downloads = "  ".into();
         let host = host_file(&s, data, None);
@@ -1737,6 +2577,54 @@ mod tests {
     }
 
     #[test]
+    fn links_and_their_names() {
+        assert!(is_link("https://example.com/a.zip"));
+        assert!(is_link(" magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny "));
+        assert!(!is_link("C:\\folder"));
+        assert!(!is_link("https://a b"));
+        assert_eq!(label_of("https://example.com/files/a%20b.zip?x=1"), "a b.zip");
+        assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"), "Big Buck Bunny");
+    }
+
+    #[test]
+    fn unfinished_downloads_are_found_by_the_list_and_the_state_beside_the_file() {
+        let dir = std::env::temp_dir().join(format!("rf-hd-unfinished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("torrent/session")).unwrap();
+        let target = dir.join("game.zip");
+        let list = |status: &str| std::fs::write(dir.join("jobs.json"), json!([{ "status": status, "target": target }]).to_string()).unwrap();
+        assert!(!jobs_have_unfinished(&dir, false), "nothing there");
+        list("paused");
+        assert!(!jobs_have_unfinished(&dir, false), "no state file: nothing to go on from");
+        std::fs::write(dir.join("game.zip.hdpart.json"), b"{}").unwrap();
+        assert!(jobs_have_unfinished(&dir, false));
+        list("complete");
+        assert!(!jobs_have_unfinished(&dir, false), "a left-over state file does not start the add-on");
+
+        std::fs::write(dir.join("torrent/session/session.json"), r#"{"torrents":{"0":{"info_hash":"abcd","is_paused":false}}}"#).unwrap();
+        assert!(!jobs_have_unfinished(&dir, false), "torrents only with their switch on");
+        assert!(jobs_have_unfinished(&dir, true));
+        std::fs::write(dir.join("torrent/paused.json"), r#"["ABCD"]"#).unwrap();
+        assert!(!jobs_have_unfinished(&dir, true), "a paused torrent does not start it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn limits_are_read_from_the_answer_and_from_the_file() {
+        use super::{LIMITS, clock_text, limits_of, minutes_of};
+        assert_eq!(limits_of(&json!({}), LIMITS), LIMITS);
+        let rpc = json!({ "max-overall-download-limit": "2097152", "hd-slow-mode": "true", "hd-slow-schedule-start": "60", "max-concurrent-downloads": "3" });
+        let file = json!({ "max-overall-download-limit": 2097152, "hd-slow-mode": true, "hd-slow-schedule-start": 60, "max-concurrent-downloads": 3 });
+        let got = limits_of(&rpc, LIMITS);
+        assert_eq!(got, limits_of(&file, LIMITS));
+        assert_eq!((got.down, got.slow, got.from, got.at_once), (2048, true, 60, 3));
+        // (less than one KB/s is a limit, not "none")
+        assert_eq!(limits_of(&json!({ "max-overall-upload-limit": "500" }), LIMITS).up, 1);
+        assert_eq!((minutes_of("09:05"), minutes_of("24:00"), minutes_of("9:60"), minutes_of("nine")), (Some(545), None, None, None));
+        assert_eq!(clock_text(545), "09:05");
+    }
+
+    #[test]
     fn link_lines_parse_bulk_and_optional_sha256() {
         let h = "a".repeat(64);
         let parsed = parse_link_lines(&format!("https://example.com/a.zip\n  https://example.com/b.iso sha256:{h}\n")).unwrap();
@@ -1745,6 +2633,18 @@ mod tests {
         assert_eq!(parsed[1], ("https://example.com/b.iso".into(), Some(h)));
         assert!(parse_link_lines("https://example.com/a.zip sha256:bad").is_err());
         assert!(parse_link_lines("   ").is_err());
+    }
+
+    #[test]
+    fn duplicate_gid_blocks_only_active_links() {
+        let list = vec![
+            json!({ "gid": "0001", "status": "complete", "files": [{ "uris": [{ "uri": "https://example.com/done.zip" }] }] }),
+            json!({ "gid": "0002", "status": "paused", "files": [{ "uris": [{ "uri": "https://example.com/paused.zip" }] }] }),
+            json!({ "gid": "0003", "status": "active", "files": [{ "uris": [{ "uri": "https://example.com/live.zip" }] }] }),
+        ];
+        assert_eq!(find_duplicate_gid(&list, "https://example.com/live.zip").as_deref(), Some("0003"));
+        assert_eq!(find_duplicate_gid(&list, "https://example.com/paused.zip"), None);
+        assert_eq!(find_duplicate_gid(&list, "https://example.com/done.zip"), None);
     }
 
     #[test]
@@ -1760,18 +2660,94 @@ mod tests {
     }
 
     #[test]
-    fn links_and_their_names() {
-        assert!(is_link("https://example.com/a.zip"));
-        assert!(is_link(" magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny "));
-        assert!(!is_link("C:\\folder"));
-        assert!(!is_link("https://a b"));
-        assert_eq!(label_of("https://example.com/files/a.zip?x=1"), "a.zip");
-        assert_eq!(label_of("magnet:?xt=urn:btih:abc&dn=Big+Buck+Bunny"), "Big Buck Bunny");
+    fn follow_guard_deduplicates_active_gid_and_releases_on_drop() {
+        let gid = "test-follow-dedup-0001";
+        assert!(!is_following(gid));
+        let mut g1 = FollowGuard(None);
+        assert!(g1.claim(gid));
+        assert!(is_following(gid));
+        let mut g2 = FollowGuard(None);
+        assert!(!g2.claim(gid), "second card must not claim the same active GID");
+        drop(g1);
+        assert!(!is_following(gid), "releasing guard frees GID for future tracking");
+        assert!(g2.claim(gid));
+    }
+
+    #[test]
+    fn resolve_torrent_place_handles_partial_wrapped_subfolder_and_flat_root() {
+        let tmp = std::env::temp_dir().join(format!("rf-hd-place-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let downloads = tmp.join("Downloads");
+        let sub = downloads.join("MyPack");
+        let wrapped = downloads.join("WrappedShow");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&wrapped).unwrap();
+        let ep1 = downloads.join("ep01.mkv");
+        let ep2 = downloads.join("ep02.mkv");
+        std::fs::write(&ep1, b"x").unwrap();
+        std::fs::write(&ep2, b"x").unwrap();
+        let sub_a = sub.join("a.mkv");
+        let sub_b = sub.join("b.mkv");
+        std::fs::write(&sub_a, b"x").unwrap();
+        std::fs::write(&sub_b, b"x").unwrap();
+        std::fs::write(wrapped.join("w1.mkv"), b"x").unwrap();
+        std::fs::write(wrapped.join("w2.mkv"), b"x").unwrap();
+        let roots = vec![downloads.clone()];
+
+        // (a) Single selected file in multi-file flat torrent resolves to that exact file
+        let v_partial = json!({
+            "dir": downloads.display().to_string(),
+            "bittorrent": { "info": { "name": "Naruto Pack" } },
+            "files": [
+                { "path": "ep01.mkv", "selected": "true" },
+                { "path": "ep02.mkv", "selected": "false" }
+            ]
+        });
+        assert_eq!(resolve_torrent_place(&v_partial, None, &roots), Some((ep1.clone(), "ep01.mkv".to_string())));
+
+        // (b) Multi-file torrent inside a dedicated subfolder resolves to that subfolder
+        let v_sub = json!({
+            "dir": sub.display().to_string(),
+            "bittorrent": { "info": { "name": "MyPack" } },
+            "files": [
+                { "path": "a.mkv", "selected": "true" },
+                { "path": "b.mkv", "selected": "true" }
+            ]
+        });
+        assert_eq!(resolve_torrent_place(&v_sub, None, &roots), Some((sub.clone(), "MyPack".to_string())));
+
+        // (c) Multi-file torrent with wrapping root folder resolves to that folder
+        let v_wrap = json!({
+            "dir": downloads.display().to_string(),
+            "bittorrent": { "info": { "name": "WrappedShow" } },
+            "files": [
+                { "path": "WrappedShow/w1.mkv", "selected": "true" },
+                { "path": "WrappedShow/w2.mkv", "selected": "true" }
+            ]
+        });
+        assert_eq!(resolve_torrent_place(&v_wrap, None, &roots), Some((wrapped.clone(), "WrappedShow".to_string())));
+
+        // (d) Flat multi-file torrent directly in Downloads root must NOT return Downloads itself
+        let v_flat = json!({
+            "dir": downloads.display().to_string(),
+            "bittorrent": { "info": { "name": "FlatPack" } },
+            "files": [
+                { "path": "ep01.mkv", "selected": "true" },
+                { "path": "ep02.mkv", "selected": "true" }
+            ]
+        });
+        let flat_res = resolve_torrent_place(&v_flat, None, &roots).unwrap();
+        assert_ne!(flat_res.0, downloads);
+        assert_eq!(flat_res.0, ep1);
+        assert_eq!(flat_res.1, "FlatPack");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
 /// Manual, end to end: the add-on installed from a zip (`HD_TEST_ZIP`, a zip with hyperdownload.exe), started by `connect`, a file
 /// downloaded from a server of the test's own through the JSON-RPC, then the add-on asked to end.
+/// Note: `aria2.addUri` blocks loopback addresses by default for SSRF protection, so point at a non-loopback test server to run.
 /// `HD_TEST_ZIP=<zip> cargo test -p rf-app --lib hyperdownload::e2e -- --ignored --nocapture`
 #[cfg(test)]
 mod e2e {

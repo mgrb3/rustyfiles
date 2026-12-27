@@ -2337,6 +2337,8 @@ pub fn main() {
                 // (the windowed add-ons in Start, where a search finds them; installs from before had none)
                 addons::sync_start_entries();
             });
+            // If HyperDownload has unfinished resumable downloads on disk, start it so active ones resume and paused ones appear.
+            hyperdownload::resume_on_startup(cx);
         }
         // DirectLook ayrı süreç: önceden başlatılır ki ilk Boşluk beklemesin (testlerde değil)
         if cx.global::<settings::Settings>().directlook_enabled && std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview && !elevated_one_shot {

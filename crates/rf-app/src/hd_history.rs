@@ -69,6 +69,20 @@ pub fn record(e: Entry) {
     save(&with_entry(load(), e));
 }
 
+/// Adds a finished download unless its file is on the list already.
+pub fn record_if_absent(e: Entry) {
+    if !load().iter().any(|o| o.path == e.path) {
+        record(e);
+    }
+}
+
+/// Takes files off the list (the files themselves stay).
+pub fn forget_many(paths: &[PathBuf]) {
+    let mut list = load();
+    list.retain(|e| !paths.contains(&e.path));
+    save(&list);
+}
+
 /// Takes one file off the list (the file itself stays).
 pub fn forget(path: &Path) {
     let mut list = load();

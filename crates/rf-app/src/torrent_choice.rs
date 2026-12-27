@@ -17,6 +17,21 @@ use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use crate::t;
 use crate::theme::{self, Palette};
 
+/// Uppercase file extension (e.g. `"MKV"`, `"SRT"`), or `None` for extensionless files, dotfiles like `".gitignore"`,
+/// and non-extension suffixes containing spaces, punctuation, or longer than 12 characters.
+pub(crate) fn file_ext(name: &str) -> Option<String> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    let trimmed = ext.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 12
+        || !trimmed.bytes().all(|b| b.is_ascii_alphanumeric())
+        || stem.is_empty()
+    {
+        return None;
+    }
+    Some(trimmed.to_ascii_uppercase())
+}
+
 // ------------------------------------------------------------------ the tree (pure)
 
 /// One row of the tree: a folder or a file.
@@ -435,7 +450,7 @@ impl Render for ChoiceView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mark, Tree};
+    use super::{Mark, Tree, file_ext};
 
     fn files(paths: &[&str]) -> Vec<(String, u64)> {
         paths.iter().map(|p| (p.to_string(), 10)).collect()
@@ -508,5 +523,20 @@ mod tests {
         let _ = t.chosen_bytes();
         assert!(t0.elapsed() < std::time::Duration::from_millis(500), "{:?}", t0.elapsed());
         assert_eq!(t.chosen().len(), 0);
+    }
+
+    #[test]
+    fn file_ext_handles_normal_missing_and_dotfiles() {
+        assert_eq!(file_ext("ep1.mkv").as_deref(), Some("MKV"));
+        assert_eq!(file_ext("archive.tar.gz").as_deref(), Some("GZ"));
+        assert_eq!(file_ext("file.nsp").as_deref(), Some("NSP"));
+        assert_eq!(file_ext("pack.7z").as_deref(), Some("7Z"));
+        assert_eq!(file_ext("deck.pptx").as_deref(), Some("PPTX"));
+        assert_eq!(file_ext("[Naruto-Kun.Hu] Toriko 001-006 [1080p]"), None);
+        assert_eq!(file_ext("foo.bar baz"), None);
+        assert_eq!(file_ext("foo.thisextensioniswaytoolong"), None);
+        assert_eq!(file_ext("README"), None);
+        assert_eq!(file_ext(".gitignore"), None);
+        assert_eq!(file_ext("trailing."), None);
     }
 }

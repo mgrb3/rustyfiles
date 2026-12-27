@@ -119,6 +119,10 @@ impl Store {
         match_url_in(&self.categories, url)
     }
 
+    pub fn match_url_with_reason(&self, url: &str) -> Option<(&Category, String)> {
+        match_url_with_reason_in(&self.categories, url)
+    }
+
     pub fn match_any_url(&self, urls: &[&str]) -> Option<&Category> {
         match_any_url_in(&self.categories, urls)
     }
@@ -522,6 +526,10 @@ pub fn load_arc() -> std::sync::Arc<Store> {
     load_unlocked()
 }
 
+pub fn load() -> Store {
+    (*load_arc()).clone()
+}
+
 fn make_id(name: &str, existing: &[Category]) -> String {
     let base: String = name
         .to_ascii_lowercase()
@@ -706,6 +714,11 @@ pub fn assign_path(path: &Path, cat_id: Option<&str>) {
     assign_paths(&[path.to_path_buf()], cat_id);
 }
 
+pub fn for_gid(gid: &str) -> Option<String> {
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_unlocked().assignments.get(&gid_key(gid)).cloned()
+}
+
 pub fn rename_gid(old_gid: &str, new_gid: &str) {
     if old_gid.is_empty() || new_gid.is_empty() || old_gid == new_gid {
         return;
@@ -717,6 +730,20 @@ pub fn rename_gid(old_gid: &str, new_gid: &str) {
     }
 }
 
+/// Copies a live `gid:<gid>` category assignment to `path:<path>` without removing `gid:<gid>`
+/// so seeding torrents retain their category while also recording it in Downloaded history.
+pub fn copy_gid_to_path(gid: &str, path: &Path) -> Option<String> {
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut store = load_for_write_unlocked()?;
+    let cat = store.assignments.get(&gid_key(gid)).cloned()?;
+    let pk = path_key(path);
+    if store.assignments.get(&pk).map(String::as_str) != Some(cat.as_str()) {
+        store.assignments.insert(pk, cat.clone());
+        save_unlocked(&store);
+    }
+    Some(cat)
+}
+
 pub fn carry_gid_to_path(gid: &str, path: &Path) -> Option<String> {
     let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut store = load_for_write_unlocked()?;
@@ -726,6 +753,20 @@ pub fn carry_gid_to_path(gid: &str, path: &Path) -> Option<String> {
         save_unlocked(&store);
     }
     cat
+}
+
+/// Removes stale `gid:*` assignments for downloads that are no longer live so the JSON never leaks entries.
+pub fn prune_gids(live_gids: &HashSet<&str>) {
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut store) = load_for_write_unlocked() else { return };
+    let before = store.assignments.len();
+    store.assignments.retain(|k, _| match k.strip_prefix("gid:") {
+        Some(g) => live_gids.contains(g),
+        None => true,
+    });
+    if store.assignments.len() != before {
+        save_unlocked(&store);
+    }
 }
 
 #[cfg(test)]
@@ -783,6 +824,20 @@ mod tests {
     }
 
     #[test]
+    fn copy_gid_to_path_preserves_live_gid_assignment() {
+        let mut s = Store::default_seeded();
+        s.assignments.insert(gid_key("seed1"), "videos".into());
+        let p = Path::new(r"C:\DL\movie.mkv");
+        let cat = s.assignments.get(&gid_key("seed1")).cloned();
+        assert_eq!(cat.as_deref(), Some("videos"));
+        if let Some(id) = cat {
+            s.assignments.insert(path_key(p), id);
+        }
+        assert_eq!(s.for_gid("seed1").map(|c| c.id.as_str()), Some("videos"));
+        assert_eq!(s.for_path(p).map(|c| c.id.as_str()), Some("videos"));
+    }
+
+    #[test]
     fn auto_match_extensions_finds_category() {
         let s = Store::default_seeded();
         assert_eq!(s.match_extension("movie.MKV").map(|c| c.id.as_str()), Some("videos"));
@@ -832,7 +887,7 @@ mod tests {
         assert_eq!(extract_site_domain("magnet:?xt=urn:btih:abc"), None);
 
         s.categories[1].urls = parse_urls("nyaa.si");
-        let (ucat, reason) = match_url_with_reason_in(&s.categories, "https://www.nyaa.si/view/9").expect("should match");
+        let (ucat, reason) = s.match_url_with_reason("https://www.nyaa.si/view/9").expect("should match");
         assert_eq!(ucat.id, "games");
         assert_eq!(reason, "nyaa.si");
 

@@ -2163,12 +2163,6 @@ pub struct Settings {
     /// With a hyperdownload that has a window of its own: its sidebar row opens rustyfiles' Downloads page instead (off: the owner
     /// chose hyperdownload's own window, 2026-12-24; the page stays for whoever prefers it).
     pub hd_downloads_in_tab: bool,
-    /// Automatically extract supported archives when a download finishes.
-    #[serde(default)]
-    pub hd_auto_extract: bool,
-    /// Move the original archive to Recycle Bin after successful auto-extraction (direct downloads only).
-    #[serde(default)]
-    pub hd_auto_extract_recycle: bool,
     /// Only an installed hyperdrive may start, and only after the user opts in.
     pub hyperdrive_enabled: bool,
     /// Preferred drive letters by account name. Mounts only last for this session.
@@ -2820,6 +2814,15 @@ pub struct Settings {
     pub ferry_inbox: String,
     /// Where HyperDownload puts what the browsers hand it; empty: the Downloads folder (HyperDownload issues 1 and 3).
     pub hd_downloads: String,
+    /// Automatically extract supported archives when a download finishes.
+    #[serde(default)]
+    pub hd_auto_extract: bool,
+    /// Move the original archive to Recycle Bin after successful auto-extraction (direct downloads only).
+    #[serde(default)]
+    pub hd_auto_extract_recycle: bool,
+    /// Auto-start HyperDownload on launch when unfinished torrents exist in persisted session state.
+    #[serde(default)]
+    pub hd_autostart_unfinished_torrents: bool,
     /// Files from a trusted device are taken without asking, into the folder above (on).
     pub ferry_auto_accept_trusted: bool,
     // ---- Settings' own memory (the settings redesign, design 4.2 and 6.8; kept by every reset and left out of an export)
@@ -3321,9 +3324,7 @@ impl Default for Settings {
             hd_pinned_top: false,
             hd_own_window: false,
             hd_torrent_notices: true,
-            hd_downloads_in_tab: false,
-            hd_auto_extract: false,
-            hd_auto_extract_recycle: false,
+            hd_downloads_in_tab: true,
             hyperdrive_enabled: false,
             hyperdrive_letters: Default::default(),
             sidebar_bin_in_list: false,
@@ -3562,6 +3563,9 @@ impl Default for Settings {
             ferry_name: String::new(),
             ferry_inbox: String::new(),
             hd_downloads: String::new(),
+            hd_auto_extract: false,
+            hd_auto_extract_recycle: false,
+            hd_autostart_unfinished_torrents: false,
             ferry_auto_accept_trusted: true,
             settings_recent: Vec::new(),
             settings_page: String::new(),

@@ -471,6 +471,27 @@ fn hd_window_exe_on_page(cx: &mut App) -> bool {
     false
 }
 
+/// hyperdownload's limits for this page. They are looked at again now and then while the page is drawn: the downloads page, the
+/// schedule and the browsers' popup change them too.
+fn hd_limits_on_page(cx: &mut App) -> crate::hyperdownload::Limits {
+    static LOOKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    if looked.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(3)) {
+        *looked = Some(std::time::Instant::now());
+        cx.spawn(async move |cx| {
+            let changed = cx.background_spawn(async { crate::hyperdownload::look_at_limits(crate::hyperdownload::running().as_ref()) }).await;
+            if changed {
+                cx.update(|cx| {
+                    crate::settings_view::pages_changed(cx);
+                    cx.refresh_windows();
+                });
+            }
+        })
+        .detach();
+    }
+    crate::hyperdownload::limits()
+}
+
 fn load(cx: &mut App) {
     let st = state(cx);
     if st.loading {
@@ -1381,6 +1402,401 @@ fn check_one(id: String, cx: &mut App) {
     .detach();
 }
 
+#[derive(Clone, Debug)]
+struct ProxyUiState {
+    loaded: bool,
+    mode: String,
+    url: String,
+    username: String,
+    has_password: bool,
+    bypass: String,
+    testing: bool,
+    test_msg: String,
+    test_ok: Option<bool>,
+}
+
+impl Default for ProxyUiState {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            mode: "system".into(),
+            url: String::new(),
+            username: String::new(),
+            has_password: false,
+            bypass: String::new(),
+            testing: false,
+            test_msg: String::new(),
+            test_ok: None,
+        }
+    }
+}
+
+static PROXY_UI: std::sync::LazyLock<std::sync::Mutex<ProxyUiState>> = std::sync::LazyLock::new(Default::default);
+
+fn proxy_state() -> ProxyUiState {
+    PROXY_UI.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn update_proxy_state(f: impl FnOnce(&mut ProxyUiState)) -> ProxyUiState {
+    let mut g = PROXY_UI.lock().unwrap_or_else(|e| e.into_inner());
+    f(&mut g);
+    g.clone()
+}
+
+fn reset_proxy_loaded() {
+    PROXY_UI.lock().unwrap_or_else(|e| e.into_inner()).loaded = false;
+}
+
+fn ensure_proxy_loaded(cx: &mut App) {
+    let need = {
+        let mut g = PROXY_UI.lock().unwrap_or_else(|e| e.into_inner());
+        if g.loaded {
+            false
+        } else {
+            g.loaded = true;
+            true
+        }
+    };
+    if !need {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        let v = cx.background_executor().spawn(async move { crate::hyperdownload::proxy_get() }).await;
+        update_proxy_state(|s| {
+            s.mode = v.get("mode").and_then(serde_json::Value::as_str).unwrap_or("system").to_string();
+            s.url = v.get("url").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            s.username = v.get("username").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+            s.has_password = v.get("hasPassword").and_then(serde_json::Value::as_bool).unwrap_or(false);
+            s.bypass = v.get("bypass").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+        });
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+fn save_proxy_async(cfg: serde_json::Value, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let res = cx.background_executor().spawn(async move { crate::hyperdownload::proxy_set(cfg) }).await;
+        if let Err(err) = res {
+            update_proxy_state(|s| {
+                s.test_ok = Some(false);
+                s.test_msg = err;
+            });
+            reset_proxy_loaded();
+            let _ = cx.update(|cx| {
+                ensure_proxy_loaded(cx);
+                cx.refresh_windows();
+            });
+            return;
+        }
+        let _ = cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
+fn proxy_settings_cards(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+    ensure_proxy_loaded(cx);
+    let st = proxy_state();
+    let mut out = Vec::new();
+    out.push(heading(p, t!("Proxy ayarları"), None));
+
+    let mode_btn = |id: &'static str, label: &'static str, mode_key: &'static str| {
+        let active = st.mode == mode_key;
+        let hover = p.hover;
+        div()
+            .id(id)
+            .h(px(28.))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .rounded(crate::theme::RADIUS_SM)
+            .border_1()
+            .border_color(if active { p.accent.opacity(0.75) } else { p.divider })
+            .bg(if active { p.accent.opacity(0.14) } else { transparent_black() })
+            .text_xs()
+            .text_color(if active { p.accent } else { p.text_secondary })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(label)
+            .on_click(move |_, _, cx| {
+                let next = update_proxy_state(|s| {
+                    s.mode = mode_key.to_string();
+                    s.test_msg.clear();
+                    s.test_ok = None;
+                });
+                if mode_key == "manual" && next.url.trim().is_empty() {
+                    update_proxy_state(|s| {
+                        s.test_msg = t!("Etkinleştirmek için bir proxy adresi girin").into();
+                        s.test_ok = None;
+                    });
+                    cx.refresh_windows();
+                    return;
+                }
+                let cfg = serde_json::json!({
+                    "mode": next.mode,
+                    "url": next.url,
+                    "username": next.username,
+                    "bypass": next.bypass,
+                    "keepPassword": true,
+                });
+                save_proxy_async(cfg, cx);
+                cx.refresh_windows();
+            })
+    };
+    let mode_row = h_flex()
+        .gap_1p5()
+        .child(mode_btn("hd-proxy-system", t!("Sistem proxy'si"), "system"))
+        .child(mode_btn("hd-proxy-manual", t!("Elle proxy"), "manual"))
+        .child(mode_btn("hd-proxy-direct", t!("Doğrudan"), "direct"));
+    out.push(card(
+        p,
+        L::Globe,
+        t!("Proxy modu"),
+        Some(t!("HTTP/HTTPS indirmeleri (paralel aralıklar ve yönlendirmeler dahil) için geçerlidir. BitTorrent trafiği ayrıdır.")),
+        mode_row.into_any_element(),
+    ));
+
+    if st.mode == "manual" {
+        let addr_display = if st.url.is_empty() { "http://127.0.0.1:7897".to_string() } else { st.url.clone() };
+        let edit_addr = crate::settings_view::button("hd-proxy-addr", p, t!("Düzenle…"), move |window, cx| {
+            let cur = proxy_state().url;
+            crate::prompt::show(
+                t!("Proxy adresi"),
+                Some("http://127.0.0.1:7897  /  socks5h://127.0.0.1:7897".to_string()),
+                Some((cur, "http://127.0.0.1:7897".to_string())),
+                vec![
+                    crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                        let url = text.unwrap_or_default().trim().to_string();
+                        if url.is_empty() {
+                            return Err(t!("Proxy adresi boş olamaz").into());
+                        }
+                        if url.split_once("://").is_some_and(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("").contains('@')) {
+                            return Err(t!("Kimlik bilgileri için kullanıcı adı / parola alanlarını kullanın").into());
+                        }
+                        let next = update_proxy_state(|s| {
+                            s.url = url.clone();
+                            s.test_msg.clear();
+                            s.test_ok = None;
+                        });
+                        save_proxy_async(
+                            serde_json::json!({
+                                "mode": "manual",
+                                "url": next.url,
+                                "username": next.username,
+                                "bypass": next.bypass,
+                                "keepPassword": true,
+                            }),
+                            cx,
+                        );
+                        cx.refresh_windows();
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        });
+        out.push(card(p, L::Link, t!("Proxy adresi"), Some(addr_display.as_str()), edit_addr));
+
+        let bypass_display = if st.bypass.trim().is_empty() {
+            t!("Atlama listesi yok (isteğe bağlı)").to_string()
+        } else {
+            st.bypass.clone()
+        };
+        let bypass_btn = crate::settings_view::button("hd-proxy-bypass", p, t!("Düzenle…"), move |window, cx| {
+            let cur = proxy_state().bypass;
+            crate::prompt::show(
+                t!("Proxy atlama listesi (isteğe bağlı)"),
+                Some(t!("Noktalı virgülle ayrılmış desenler (ör. localhost;127.*;192.168.*;<local>)").to_string()),
+                Some((cur, "localhost;127.*;192.168.*;<local>".to_string())),
+                vec![
+                    crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                        let bypass = text.unwrap_or_default().trim().to_string();
+                        let next = update_proxy_state(|s| s.bypass = bypass);
+                        if !next.url.trim().is_empty() {
+                            save_proxy_async(
+                                serde_json::json!({
+                                    "mode": "manual",
+                                    "url": next.url,
+                                    "username": next.username,
+                                    "bypass": next.bypass,
+                                    "keepPassword": true,
+                                }),
+                                cx,
+                            );
+                        }
+                        cx.refresh_windows();
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        });
+        out.push(card(p, L::CircleSlash, t!("Proxy atlama listesi (isteğe bağlı)"), Some(bypass_display.as_str()), bypass_btn));
+
+        let user_btn = crate::settings_view::button("hd-proxy-user", p, t!("Proxy kullanıcı adı (isteğe bağlı)"), move |window, cx| {
+            let cur = proxy_state().username;
+            crate::prompt::show(
+                t!("Proxy kullanıcı adı (isteğe bağlı)"),
+                None,
+                Some((cur, String::new())),
+                vec![
+                    crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                        let username = text.unwrap_or_default().trim().to_string();
+                        let next = update_proxy_state(|s| s.username = username);
+                        if !next.url.trim().is_empty() {
+                            save_proxy_async(
+                                serde_json::json!({
+                                    "mode": "manual",
+                                    "url": next.url,
+                                    "username": next.username,
+                                    "bypass": next.bypass,
+                                    "keepPassword": true,
+                                }),
+                                cx,
+                            );
+                        }
+                        cx.refresh_windows();
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        });
+        let pass_btn = crate::settings_view::button("hd-proxy-pass", p, t!("Proxy parolası (isteğe bağlı)"), move |window, cx| {
+            if proxy_state().url.trim().is_empty() {
+                update_proxy_state(|s| {
+                    s.test_ok = Some(false);
+                    s.test_msg = t!("Etkinleştirmek için bir proxy adresi girin").into();
+                });
+                cx.refresh_windows();
+                return;
+            }
+            crate::prompt::show_secret(
+                t!("Proxy parolası (isteğe bağlı)"),
+                Some(t!("Kayıtlı parolayı temizlemek için boş bırakın").to_string()),
+                String::new(),
+                vec![
+                    crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                        let password = text.unwrap_or_default();
+                        let cur = proxy_state();
+                        if cur.url.trim().is_empty() {
+                            return Err(t!("Etkinleştirmek için bir proxy adresi girin").into());
+                        }
+                        let next = update_proxy_state(|s| s.has_password = !password.is_empty());
+                        save_proxy_async(
+                            serde_json::json!({
+                                "mode": "manual",
+                                "url": next.url,
+                                "username": next.username,
+                                "bypass": next.bypass,
+                                "password": password,
+                                "keepPassword": false,
+                            }),
+                            cx,
+                        );
+                        cx.refresh_windows();
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        });
+        let auth_note = format!(
+            "{} · {}",
+            if st.username.is_empty() { t!("Kullanıcı yok") } else { st.username.as_str() },
+            if st.has_password { t!("Parola kayıtlı") } else { t!("Parola yok") }
+        );
+        out.push(card(p, L::Lock, t!("Proxy kimlik doğrulaması (isteğe bağlı)"), Some(auth_note.as_str()), h_flex().gap_2().child(user_btn).child(pass_btn).into_any_element()));
+    }
+
+    let test_label = if st.testing { t!("Test ediliyor…") } else { t!("Bağlantıyı test et") };
+    let test_btn = crate::settings_view::button("hd-proxy-test", p, test_label, move |_, cx| {
+        let already = {
+            let mut g = PROXY_UI.lock().unwrap_or_else(|e| e.into_inner());
+            if g.testing {
+                true
+            } else {
+                g.testing = true;
+                g.test_msg = t!("Bağlantı test ediliyor…").into();
+                g.test_ok = None;
+                false
+            }
+        };
+        if already {
+            return;
+        }
+        let cur = proxy_state();
+        let cfg = serde_json::json!({
+            "mode": cur.mode,
+            "url": cur.url,
+            "username": cur.username,
+            "bypass": cur.bypass,
+            "keepPassword": true,
+            "testUrl": "https://example.com",
+        });
+        cx.refresh_windows();
+        cx.spawn(async move |cx| {
+            let res = cx.background_executor().spawn(async move { crate::hyperdownload::proxy_test(cfg) }).await;
+            update_proxy_state(|s| {
+                s.testing = false;
+                match res {
+                    Ok((status, ms, eff)) => {
+                        s.test_ok = Some(true);
+                        s.test_msg = format!("{} · HTTP {status} · {ms} ms ({eff})", t!("Tamam"));
+                    }
+                    Err(e) => {
+                        s.test_ok = Some(false);
+                        s.test_msg = format!("{}: {e}", t!("Başarısız"));
+                    }
+                }
+            });
+            let _ = cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    });
+    let test_note = if st.test_msg.is_empty() {
+        div().text_xs().text_color(p.text_secondary).child(t!("Seçili proxy modu üzerinden https://example.com adresini doğrular")).into_any_element()
+    } else {
+        let color = match st.test_ok {
+            Some(true) => rgb(0x30d158).into(),
+            Some(false) => p.danger,
+            None => p.text_secondary,
+        };
+        div().text_xs().text_color(color).child(st.test_msg.clone()).into_any_element()
+    };
+    out.push(
+        h_flex()
+            .w_full()
+            .p_3()
+            .gap_3()
+            .items_center()
+            .rounded(crate::theme::RADIUS)
+            .bg(p.card_bg)
+            .border_1()
+            .border_color(p.border)
+            .child(Icon::new(L::Wifi).size(px(18.)).text_color(p.text_secondary))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(div().text_sm().child(t!("Bağlantıyı test et")))
+                    .child(test_note),
+            )
+            .child(test_btn)
+            .into_any_element(),
+    );
+    out
+}
+
 /// The settings of an installed add-on, under the cards when its "Settings" button is on, and always while Settings' search reads
 /// the pages (so they are found by name: an add-on's settings belong to the search only while it is installed).
 fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App) -> Vec<AnyElement> {
@@ -1410,24 +1826,6 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                     button("hd-window-settings", p, t!("Aç"), |_, cx| { crate::hyperdownload::open_window(vec!["--settings".into()], cx); })));
             }
             out.push(download_folder_card(p, cx));
-            let own = cx.global::<crate::settings::Settings>().hd_own_window;
-            out.push(card(
-                p,
-                L::PictureInPicture2,
-                t!("İndirilenler ayrı pencerede açılsın"),
-                Some(t!("Kenar çubuğundaki hyperdownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
-                crate::settings_view::switch("hd-own-window", p, own, move |_, cx| crate::settings::update(cx, |s| s.hd_own_window = !own)),
-            ));
-            if has_window_exe {
-                let in_tab = cx.global::<crate::settings::Settings>().hd_downloads_in_tab;
-                out.push(card(
-                    p,
-                    L::PanelTop,
-                    t!("İndirilenler rustyfiles sekmesinde açılsın"),
-                    Some(t!("Kenar çubuğundaki hyperdownload satırı, hyperdownload'ın kendi penceresi yerine rustyfiles'ın sayfasını açar")),
-                    crate::settings_view::switch("hd-in-tab", p, in_tab, move |_, cx| crate::settings::update(cx, |s| s.hd_downloads_in_tab = !in_tab)),
-                ));
-            }
             let auto_extract = cx.global::<crate::settings::Settings>().hd_auto_extract;
             out.push(card(
                 p,
@@ -1456,6 +1854,278 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 Some(t!("Windows bildirimi gösterir: videoysa İzle düğmesiyle, bitince Klasörde göster ile")),
                 crate::settings_view::switch("hd-torrent-notices", p, notices, move |_, cx| crate::settings::update(cx, |s| s.hd_torrent_notices = !notices)),
             ));
+            let autostart_torrents = cx.global::<crate::settings::Settings>().hd_autostart_unfinished_torrents;
+            out.push(card(
+                p,
+                L::Play,
+                t!("Bitmemiş torrentler için otomatik başlat"),
+                Some(t!("rustyfiles açıldığında kaydedilmiş bitmemiş torrent varsa hyperdownload'u başlatır")),
+                crate::settings_view::switch("hd-autostart-torrents", p, autostart_torrents, move |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_autostart_unfinished_torrents = !s.hd_autostart_unfinished_torrents);
+                }),
+            ));
+            let limits = hd_limits_on_page(cx);
+            let (turtle_on, turtle_dl, turtle_ul) = (limits.slow, limits.slow_down, limits.slow_up);
+            out.push(card(
+                p,
+                L::Gauge,
+                t!("Kaplumbağa modu (alternatif hız sınırları)"),
+                Some(t!("Açıkken normal sınırlar yerine aşağıdaki düşük hız sınırlarını kullanır")),
+                crate::settings_view::switch("hd-turtle-enabled", p, turtle_on, move |_, cx| {
+                    crate::hyperdownload::change_options(serde_json::json!({ "hd-slow-mode": !turtle_on }), cx);
+                }),
+            ));
+            let turtle_dl_label = if turtle_dl == 0 { t!("Sınırsız").to_string() } else { crate::downloads_view::format_limit_kbps(turtle_dl) };
+            let turtle_dl_btn = crate::settings_view::button("hd-turtle-dl", p, turtle_dl_label, move |window, cx| {
+                let cur = turtle_dl;
+                let init = if cur == 0 { String::new() } else { cur.to_string() };
+                crate::prompt::show(
+                    t!("Kaplumbağa indirme sınırı"),
+                    Some(t!("Azami indirme hızı, KB/sn (0 veya boş = sınırsız):").to_string()),
+                    Some((init, t!("ör. 512").to_string())),
+                    vec![
+                        crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                            let raw = text.unwrap_or_default();
+                            let trimmed = raw.trim();
+                            let kbps = if trimmed.is_empty() {
+                                0
+                            } else {
+                                trimmed.parse::<u64>().map_err(|_| t!("KB/sn cinsinden bir sayı girin (0 = sınırsız)").to_string())?
+                            };
+                            crate::hyperdownload::change_options(serde_json::json!({ "hd-alt-download-limit": crate::hyperdownload::rate_text(kbps) }), cx);
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                );
+            });
+            out.push(card(
+                p,
+                L::ArrowDown,
+                t!("Kaplumbağa indirme sınırı"),
+                Some(t!("Kaplumbağa modu açıkken uygulanacak azami indirme hızı")),
+                turtle_dl_btn,
+            ));
+            let turtle_ul_label = if turtle_ul == 0 { t!("Sınırsız").to_string() } else { crate::downloads_view::format_limit_kbps(turtle_ul) };
+            let turtle_ul_btn = crate::settings_view::button("hd-turtle-ul", p, turtle_ul_label, move |window, cx| {
+                let cur = turtle_ul;
+                let init = if cur == 0 { String::new() } else { cur.to_string() };
+                crate::prompt::show(
+                    t!("Kaplumbağa yükleme sınırı"),
+                    Some(t!("Azami yükleme hızı, KB/sn (0 veya boş = sınırsız):").to_string()),
+                    Some((init, t!("ör. 128").to_string())),
+                    vec![
+                        crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                            let raw = text.unwrap_or_default();
+                            let trimmed = raw.trim();
+                            let kbps = if trimmed.is_empty() {
+                                0
+                            } else {
+                                trimmed.parse::<u64>().map_err(|_| t!("KB/sn cinsinden bir sayı girin (0 = sınırsız)").to_string())?
+                            };
+                            crate::hyperdownload::change_options(serde_json::json!({ "hd-alt-upload-limit": crate::hyperdownload::rate_text(kbps) }), cx);
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                );
+            });
+            out.push(card(
+                p,
+                L::ArrowUp,
+                t!("Kaplumbağa yükleme sınırı"),
+                Some(t!("Kaplumbağa modu açıkken uygulanacak azami yükleme hızı")),
+                turtle_ul_btn,
+            ));
+            let sched_on = limits.scheduled;
+            let (sched_start, sched_end) = (crate::hyperdownload::clock_text(limits.from), crate::hyperdownload::clock_text(limits.to));
+            let sched_days = limits.days;
+            out.push(card(
+                p,
+                L::Clock,
+                t!("Kaplumbağa modu zamanlaması"),
+                Some(t!("Belirtilen saat ve günlerde Kaplumbağa modunu otomatik açıp kapatır")),
+                crate::settings_view::switch("hd-turtle-sched-on", p, sched_on, move |_, cx| {
+                    crate::hyperdownload::change_options(serde_json::json!({ "hd-slow-schedule-enabled": !sched_on }), cx);
+                }),
+            ));
+            if sched_on {
+                let start_btn = crate::settings_view::button("hd-turtle-sched-start", p, sched_start.clone(), move |window, cx| {
+                    let cur = crate::hyperdownload::clock_text(limits.from);
+                    crate::prompt::show(
+                        t!("Başlangıç (SS:DD)"),
+                        Some("00:00 – 23:59".to_string()),
+                        Some((cur, "09:00".to_string())),
+                        vec![
+                            crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                                let at = crate::hyperdownload::minutes_of(&text.unwrap_or_default()).ok_or("HH:MM")?;
+                                crate::hyperdownload::change_options(serde_json::json!({ "hd-slow-schedule-start": at }), cx);
+                                Ok(())
+                            }),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                });
+                let end_btn = crate::settings_view::button("hd-turtle-sched-end", p, sched_end.clone(), move |window, cx| {
+                    let cur = crate::hyperdownload::clock_text(limits.to);
+                    crate::prompt::show(
+                        t!("Bitiş (SS:DD)"),
+                        Some("00:00 – 23:59".to_string()),
+                        Some((cur, "23:00".to_string())),
+                        vec![
+                            crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                                let at = crate::hyperdownload::minutes_of(&text.unwrap_or_default()).ok_or("HH:MM")?;
+                                crate::hyperdownload::change_options(serde_json::json!({ "hd-slow-schedule-end": at }), cx);
+                                Ok(())
+                            }),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                });
+                let mut days_row = h_flex().gap_1().flex_wrap().items_center();
+                let hover = p.hover;
+                for (bit, label) in [(0u8, "Mo"), (1, "Tu"), (2, "We"), (3, "Th"), (4, "Fr"), (5, "Sa"), (6, "Su")] {
+                    let on = (sched_days & (1 << bit)) != 0;
+                    days_row = days_row.child(
+                        div()
+                            .id(("hd-turtle-day", bit as usize))
+                            .h(px(26.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .rounded(crate::theme::RADIUS_SM)
+                            .border_1()
+                            .border_color(if on { p.accent.opacity(0.75) } else { p.border })
+                            .bg(if on { p.accent.opacity(0.16) } else { p.hover.opacity(0.45) })
+                            .text_xs()
+                            .text_color(if on { p.accent } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(label)
+                            .on_click(move |_, _, cx| {
+                                crate::hyperdownload::change_options(serde_json::json!({ "hd-slow-schedule-days": sched_days ^ (1 << bit) }), cx);
+                            }),
+                    );
+                }
+                let controls = h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .child(start_btn)
+                    .child(div().text_xs().text_color(p.text_secondary).child("→"))
+                    .child(end_btn)
+                    .child(days_row);
+                out.push(card(p, L::Clock, t!("Başlangıç (SS:DD)"), Some(format!("{sched_start} → {sched_end}").as_str()), controls.into_any_element()));
+            }
+            let max_conc = limits.at_once;
+            let conc_display = if max_conc == 0 { t!("Sınırsız").to_string() } else { max_conc.to_string() };
+            let conc_btn = crate::settings_view::button("hd-max-concurrent", p, conc_display, move |window, cx| {
+                let cur = max_conc;
+                let init = if cur == 0 { String::new() } else { cur.to_string() };
+                crate::prompt::show(
+                    t!("Eşzamanlı indirme sınırı"),
+                    Some(t!("Aynı anda en fazla kaç indirme çalışsın (0 veya boş = sınırsız):").to_string()),
+                    Some((init, "0".to_string())),
+                    vec![
+                        crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                            let raw = text.unwrap_or_default();
+                            let trimmed = raw.trim();
+                            let n = if trimmed.is_empty() { Some(0) } else { trimmed.parse::<u64>().ok() };
+                            let n = n.filter(|n| *n <= crate::hyperdownload::MOST_AT_ONCE).ok_or(t!("0 ile 10 arasında bir tam sayı girin"))?;
+                            crate::hyperdownload::change_options(serde_json::json!({ "max-concurrent-downloads": n }), cx);
+                            Ok(())
+                        }),
+                        crate::prompt::Button::cancel(),
+                    ],
+                    window,
+                    cx,
+                );
+            });
+            out.push(card(
+                p,
+                L::Layers,
+                t!("Eşzamanlı indirme sınırı"),
+                Some(t!("0 = sınırsız; sınırı aşan indirmeler sıraya alınır")),
+                conc_btn,
+            ));
+            let seed_btn = crate::settings_view::button("hd-seed-limits", p, t!("Düzenle…"), move |window, cx| {
+                let win = window.window_handle();
+                cx.spawn(async move |cx| {
+                    let opts = cx.background_executor().spawn(async move { crate::hyperdownload::get_global_options() }).await;
+                    let cur_ratio = opts.get("seed-ratio").and_then(serde_json::Value::as_str).unwrap_or("1").to_string();
+                    let cur_time = opts.get("seed-time").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
+                    let _ = cx.update(|cx| {
+                        let _ = win.update(cx, |_, window, cx| {
+                            crate::prompt::show(
+                                t!("Paylaşım oranı sınırı"),
+                                Some(t!("Seed durdurma oranı (varsayılan 1.0, 0 = sınırsız):").to_string()),
+                                Some((cur_ratio, "1.0".to_string())),
+                                vec![
+                                    crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                                        let r = text.unwrap_or_default().trim().to_string();
+                                        let val: f64 = if r.is_empty() { 0.0 } else { r.parse().map_err(|_| t!("Geçerli bir sayı girin").to_string())? };
+                                        if !val.is_finite() || val < 0.0 {
+                                            return Err(t!("Geçerli bir sayı girin").to_string());
+                                        }
+                                        let payload = serde_json::json!({ "seed-ratio": val.to_string() });
+                                        crate::hyperdownload::change_options(payload, cx);
+                                        Ok(())
+                                    }),
+                                    crate::prompt::Button::new(t!("Süre sınırı…"), crate::prompt::Kind::Normal, move |_, window, cx| {
+                                        let t_init = cur_time.clone();
+                                        crate::prompt::show(
+                                            t!("Paylaşım süresi sınırı"),
+                                            Some(t!("Seed süresi, dakika (boş = sınırsız, 0 = seed yapma):").to_string()),
+                                            Some((t_init, "60".to_string())),
+                                            vec![
+                                                crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, |text, _, cx| {
+                                                    let raw = text.unwrap_or_default();
+                                                    let s = raw.trim();
+                                                    let payload = if s.is_empty() {
+                                                        serde_json::json!({ "seed-time": "" })
+                                                    } else {
+                                                        let mins: f64 = s.parse().map_err(|_| t!("Geçerli bir sayı girin").to_string())?;
+                                                        if !mins.is_finite() || mins < 0.0 {
+                                                            return Err(t!("Geçerli bir sayı girin").to_string());
+                                                        }
+                                                        serde_json::json!({ "seed-time": mins.to_string() })
+                                                    };
+                                                    crate::hyperdownload::change_options(payload, cx);
+                                                    Ok(())
+                                                }),
+                                                crate::prompt::Button::cancel(),
+                                            ],
+                                            window,
+                                            cx,
+                                        );
+                                        Ok(())
+                                    }),
+                                    crate::prompt::Button::cancel(),
+                                ],
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                })
+                .detach();
+            });
+            out.push(card(
+                p,
+                L::Upload,
+                t!("Torrent paylaşım (seed) sınırları"),
+                Some(t!("Tamamlanan torrentlerin seed durdurma oranı ve süresi")),
+                seed_btn,
+            ));
+            out.extend(proxy_settings_cards(p, cx));
             if let Some(info) = info {
                 out.extend(extension_card(info, p, cx));
             }

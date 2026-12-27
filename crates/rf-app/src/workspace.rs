@@ -11533,7 +11533,7 @@ impl Workspace {
             head = head.child(self.sidebar_item(
                 "sb-downloads".into(),
                 L::ArrowDownToLine,
-                crate::downloads_view::ember(),
+                p.accent,
                 "hyperdownload".into(),
                 Location::Downloads,
                 cur == Location::Downloads,
