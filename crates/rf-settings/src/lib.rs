@@ -2822,6 +2822,8 @@ pub struct Settings {
     /// Move the original archive to Recycle Bin after successful auto-extraction (direct downloads only).
     #[serde(default)]
     pub hd_auto_extract_recycle: bool,
+    /// Show "Download from a link…" in the folder background right-click menu.
+    pub hd_context_menu: bool,
     /// What to do when downloading a file whose name already exists in the target folder:
     /// `"ask"`, `"rename"`, `"replace"`, or `"cancel"`.
     #[serde(default = "default_hd_existing_file")]
@@ -3576,6 +3578,7 @@ impl Default for Settings {
             hd_ask_folder: true,
             hd_auto_extract: false,
             hd_auto_extract_recycle: false,
+            hd_context_menu: true,
             hd_existing_file: default_hd_existing_file(),
             hd_recycle_bin_action: default_hd_recycle_bin_action(),
             hd_autostart_unfinished_torrents: false,

@@ -4809,6 +4809,7 @@ fn download_source_with_options_and_files(
     // a video of a torrent can be watched while it downloads: the card gets an "İzle" button (its id is known once it is made)
     let card = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (watch_tx, mut watch_rx) = futures::channel::mpsc::unbounded::<(PathBuf, String, usize)>();
+    let (pause_sync_tx, mut pause_sync_rx) = futures::channel::mpsc::unbounded::<bool>();
     {
         let card = card.clone();
         cx.spawn(async move |cx| {
@@ -4833,6 +4834,26 @@ fn download_source_with_options_and_files(
         })
         .detach();
     }
+    {
+        let card = card.clone();
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while let Some(is_paused) = pause_sync_rx.next().await {
+                let mut id = card.load(std::sync::atomic::Ordering::Acquire);
+                for _ in 0..10 {
+                    if id != 0 {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
+                    id = card.load(std::sync::atomic::Ordering::Acquire);
+                }
+                if id != 0 {
+                    let _ = cx.update(|cx| crate::status_center::set_paused(cx, id, is_paused));
+                }
+            }
+        })
+        .detach();
+    }
     cx.spawn(async move |cx| {
         use futures::StreamExt;
         while let Some((name, tdir, files, suggested, initial_cat, reply)) = ask_rx.next().await {
@@ -4848,6 +4869,21 @@ fn download_source_with_options_and_files(
     let extract_slot: Arc<std::sync::Mutex<Option<(PathBuf, bool, Option<String>)>>> = Arc::new(std::sync::Mutex::new(None));
     let extract_slot_thread = extract_slot.clone();
     let card_on_done = card.clone();
+    let initial_gid_for_cancel = match &source {
+        Source::Follow(g) => g.clone(),
+        _ => String::new(),
+    };
+    let initial_url_for_cancel = match &source {
+        Source::Link(u) => u.clone(),
+        _ => String::new(),
+    };
+    let cancel_meta: Arc<std::sync::Mutex<(String, String, String, bool)>> = Arc::new(std::sync::Mutex::new((
+        initial_gid_for_cancel,
+        initial_url_for_cancel,
+        label.clone(),
+        matches!(source, Source::TorrentFile(_)),
+    )));
+    let cancel_meta_thread = cancel_meta.clone();
     let id = crate::status_center::start_with_id(
         cx,
         title,
@@ -4905,8 +4941,13 @@ fn download_source_with_options_and_files(
                 crate::hd_categories::assign_gid(&gid, Some(cat_id));
             }
             let mut tracked_gid = gid.clone();
+            {
+                let mut m = cancel_meta_thread.lock().unwrap_or_else(|e| e.into_inner());
+                m.0 = tracked_gid.clone();
+            }
             let mut active_category = initial_category.clone();
             let mut paused = false;
+            let mut pause_grace_until: Option<Instant> = None;
             let mut asked = false;
             let mut offered = false;
             // (one that had begun before this card, at rustyfiles' start, is not announced as a new one; `None` until it is looked at)
@@ -4930,6 +4971,7 @@ fn download_source_with_options_and_files(
                     // (asked again the next time round when it did not get through)
                     if rpc.call(if want_pause { "aria2.pause" } else { "aria2.unpause" }, vec![json!(tracked_gid)]).is_ok() {
                         paused = want_pause;
+                        pause_grace_until = Some(Instant::now() + Duration::from_millis(1800));
                     }
                 }
                 let v = match rpc.call("aria2.tellStatus", vec![json!(tracked_gid)]) {
@@ -4952,6 +4994,16 @@ fn download_source_with_options_and_files(
                 };
                 silent = None;
                 let s = seen(&v);
+                if s.status == "paused" || s.status == "active" {
+                    let remote_paused = s.status == "paused";
+                    if remote_paused == paused {
+                        pause_grace_until = None;
+                    } else if pause_grace_until.is_none_or(|until| Instant::now() >= until) {
+                        paused = remote_paused;
+                        pause_grace_until = None;
+                        let _ = pause_sync_tx.unbounded_send(remote_paused);
+                    }
+                }
                 if let Some(live) = v.get("gid").and_then(Value::as_str).filter(|s| !s.is_empty() && *s != tracked_gid.as_str()) {
                     if !follow_guard.claim(live) {
                         dup_flag.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4959,6 +5011,17 @@ fn download_source_with_options_and_files(
                     }
                     crate::hd_categories::rename_gid(&tracked_gid, live);
                     tracked_gid = live.to_string();
+                    let mut m = cancel_meta_thread.lock().unwrap_or_else(|e| e.into_inner());
+                    m.0 = tracked_gid.clone();
+                }
+                if v.get("hdKind").and_then(Value::as_str) == Some("torrent") {
+                    let mut m = cancel_meta_thread.lock().unwrap_or_else(|e| e.into_inner());
+                    m.3 = true;
+                } else if let Some(u) = v.pointer("/files/0/uris/0/uri").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    let mut m = cancel_meta_thread.lock().unwrap_or_else(|e| e.into_inner());
+                    if m.1.is_empty() {
+                        m.1 = u.to_string();
+                    }
                 }
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the card shows this same speed as the Downloads page (issue 5687)
@@ -4988,6 +5051,10 @@ fn download_source_with_options_and_files(
                     && real != last_title
                 {
                     last_title = real.to_string();
+                    {
+                        let mut m = cancel_meta_thread.lock().unwrap_or_else(|e| e.into_inner());
+                        m.2 = real.to_string();
+                    }
                     if let Some(retitle) = &t.retitle {
                         retitle(format!("{} {real}", crate::t!("İndiriliyor:")));
                     }
@@ -5165,6 +5232,251 @@ fn download_source_with_options_and_files(
         })),
     );
     card.store(id, std::sync::atomic::Ordering::Release);
+    let cancel_prompt_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::status_center::set_on_cancel(cx, id, move |target_win: Option<gpui::AnyWindowHandle>, cx: &mut gpui::App| {
+        if cancel_prompt_open.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let (gid, url_hint, disp_name, is_torrent) = cancel_meta.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if gid.is_empty() {
+            cancel_prompt_open.store(false, std::sync::atomic::Ordering::Release);
+            crate::status_center::cancel_op_by_id(cx, id);
+            return;
+        }
+        let name = if disp_name.is_empty() { gid.clone() } else { disp_name };
+        let open_reset = cancel_prompt_open.clone();
+        let shown_on_main = target_win.is_some_and(|wh| {
+            let gid = gid.clone();
+            let url_hint = url_hint.clone();
+            let name = name.clone();
+            let open_reset_btn = open_reset.clone();
+            let open_reset_dis = open_reset.clone();
+            wh.update(cx, |_, window, cx| {
+                window.activate_window();
+                if is_torrent {
+                    let pref = crate::downloads_view::load_delete_pref();
+                    let save_toggle = std::rc::Rc::new(std::cell::Cell::new(pref.save));
+                    let save_a = save_toggle.clone();
+                    let save_b = save_toggle.clone();
+                    let (g_a, g_b) = (gid.clone(), gid);
+                    let (open_a, open_b) = (open_reset_btn.clone(), open_reset_btn.clone());
+                    let msg = crate::t!("\"{name}\" kaldırılsın mı?\nYalnızca torrent kaydını mı yoksa indirilen dosyaları da mı silmek istediğinizi seçin.").replace("{name}", &name);
+                    let check = crate::prompt::Check {
+                        label: crate::t!("Son seçimimi hatırla").into(),
+                        note: gpui::SharedString::default(),
+                        on: save_toggle,
+                    };
+                    let only_kind = if pref.save && pref.delete_files { crate::prompt::Kind::Normal } else { crate::prompt::Kind::Primary };
+                    let files_kind = if pref.save && pref.delete_files { crate::prompt::Kind::Primary } else { crate::prompt::Kind::Normal };
+                    crate::prompt::show_with_checks_and_dismiss(
+                        crate::t!("Torrenti sil"),
+                        Some(msg),
+                        Vec::new(),
+                        vec![check],
+                        vec![
+                            crate::prompt::Button::new(crate::t!("Yalnızca torrent"), only_kind, move |_, _, cx| {
+                                let p = crate::downloads_view::DeletePref { save: save_a.get(), delete_files: false };
+                                let g = g_a.clone();
+                                let open = open_a.clone();
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            crate::downloads_view::save_delete_pref(p);
+                                            stop_and_remove_gids_mode(&[g], false);
+                                        })
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        crate::status_center::cancel_op_by_id(cx, id);
+                                        open.store(false, std::sync::atomic::Ordering::Release);
+                                    });
+                                })
+                                .detach();
+                                Ok(())
+                            }),
+                            crate::prompt::Button::new(crate::t!("Torrent ve dosyalar"), files_kind, move |_, _, cx| {
+                                let p = crate::downloads_view::DeletePref { save: save_b.get(), delete_files: true };
+                                let g = g_b.clone();
+                                let open = open_b.clone();
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            crate::downloads_view::save_delete_pref(p);
+                                            stop_and_remove_gids_mode(&[g], true);
+                                        })
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        crate::status_center::cancel_op_by_id(cx, id);
+                                        open.store(false, std::sync::atomic::Ordering::Release);
+                                    });
+                                })
+                                .detach();
+                                Ok(())
+                            }),
+                            crate::prompt::Button::new(crate::t!("İptal"), crate::prompt::Kind::Normal, move |_, _, _| {
+                                open_reset_btn.store(false, std::sync::atomic::Ordering::Release);
+                                Ok(())
+                            }),
+                        ],
+                        None,
+                        move |_| open_reset_dis.store(false, std::sync::atomic::Ordering::Release),
+                        window,
+                        cx,
+                    );
+                } else {
+                    let msg = crate::t!("\"{name}\" şu anda indiriliyor. İndirme durdurulup listeden kaldırılsın mı?").replace("{name}", &name);
+                    let item = (gid, url_hint, name);
+                    let open_yes = open_reset_btn.clone();
+                    crate::prompt::show_with_checks_and_dismiss(
+                        crate::t!("Etkin indirme durdurulsun mu?"),
+                        Some(msg),
+                        Vec::new(),
+                        Vec::new(),
+                        vec![
+                            crate::prompt::Button::new(crate::t!("Durdur ve kaldır"), crate::prompt::Kind::Primary, move |_, _, cx| {
+                                let item = item.clone();
+                                let open = open_yes.clone();
+                                cx.spawn(async move |cx| {
+                                    cx.background_executor()
+                                        .spawn(async move { stop_and_remove_http_gids_with_hints(&[item]) })
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        crate::status_center::cancel_op_by_id(cx, id);
+                                        open.store(false, std::sync::atomic::Ordering::Release);
+                                    });
+                                })
+                                .detach();
+                                Ok(())
+                            }),
+                            crate::prompt::Button::new(crate::t!("İptal"), crate::prompt::Kind::Normal, move |_, _, _| {
+                                open_reset_btn.store(false, std::sync::atomic::Ordering::Release);
+                                Ok(())
+                            }),
+                        ],
+                        None,
+                        move |_| open_reset_dis.store(false, std::sync::atomic::Ordering::Release),
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .is_ok()
+        });
+        if shown_on_main {
+            return;
+        }
+        // No main browser window available: fall back to a standalone prompt window.
+        let on_cancel_win: std::rc::Rc<dyn Fn(&mut gpui::App)> = {
+            let open = cancel_prompt_open.clone();
+            std::rc::Rc::new(move |_| open.store(false, std::sync::atomic::Ordering::Release))
+        };
+        if is_torrent {
+            let pref = crate::downloads_view::load_delete_pref();
+            let (g_a, g_b) = (gid.clone(), gid);
+            let (open_a, open_b) = (cancel_prompt_open.clone(), cancel_prompt_open.clone());
+            let open_c = cancel_prompt_open.clone();
+            let msg = crate::t!("\"{name}\" kaldırılsın mı?\nYalnızca torrent kaydını mı yoksa indirilen dosyaları da mı silmek istediğinizi seçin.").replace("{name}", &name);
+            open_standalone_choice(
+                crate::t!("Torrenti sil"),
+                msg,
+                Some(crate::t!("Son seçimimi hatırla")),
+                vec![
+                    StandaloneChoiceBtn {
+                        label: crate::t!("Yalnızca torrent"),
+                        primary: !(pref.save && pref.delete_files),
+                        danger: false,
+                        run: std::rc::Rc::new(move |rem, cx| {
+                            let p = crate::downloads_view::DeletePref { save: rem, delete_files: false };
+                            let g = g_a.clone();
+                            let open = open_a.clone();
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        crate::downloads_view::save_delete_pref(p);
+                                        stop_and_remove_gids_mode(&[g], false);
+                                    })
+                                    .await;
+                                let _ = cx.update(|cx| {
+                                    crate::status_center::cancel_op_by_id(cx, id);
+                                    open.store(false, std::sync::atomic::Ordering::Release);
+                                });
+                            })
+                            .detach();
+                        }),
+                    },
+                    StandaloneChoiceBtn {
+                        label: crate::t!("Torrent ve dosyalar"),
+                        primary: pref.save && pref.delete_files,
+                        danger: false,
+                        run: std::rc::Rc::new(move |rem, cx| {
+                            let p = crate::downloads_view::DeletePref { save: rem, delete_files: true };
+                            let g = g_b.clone();
+                            let open = open_b.clone();
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        crate::downloads_view::save_delete_pref(p);
+                                        stop_and_remove_gids_mode(&[g], true);
+                                    })
+                                    .await;
+                                let _ = cx.update(|cx| {
+                                    crate::status_center::cancel_op_by_id(cx, id);
+                                    open.store(false, std::sync::atomic::Ordering::Release);
+                                });
+                            })
+                            .detach();
+                        }),
+                    },
+                    StandaloneChoiceBtn {
+                        label: crate::t!("İptal"),
+                        primary: false,
+                        danger: false,
+                        run: std::rc::Rc::new(move |_, _| open_c.store(false, std::sync::atomic::Ordering::Release)),
+                    },
+                ],
+                on_cancel_win,
+                cx,
+            );
+        } else {
+            let msg = crate::t!("\"{name}\" şu anda indiriliyor. İndirme durdurulup listeden kaldırılsın mı?").replace("{name}", &name);
+            let item = (gid, url_hint, name);
+            let open_yes = cancel_prompt_open.clone();
+            let open_c = cancel_prompt_open.clone();
+            open_standalone_choice(
+                crate::t!("Etkin indirme durdurulsun mu?"),
+                msg,
+                None,
+                vec![
+                    StandaloneChoiceBtn {
+                        label: crate::t!("Durdur ve kaldır"),
+                        primary: true,
+                        danger: false,
+                        run: std::rc::Rc::new(move |_, cx| {
+                            let item = item.clone();
+                            let open = open_yes.clone();
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .spawn(async move { stop_and_remove_http_gids_with_hints(&[item]) })
+                                    .await;
+                                let _ = cx.update(|cx| {
+                                    crate::status_center::cancel_op_by_id(cx, id);
+                                    open.store(false, std::sync::atomic::Ordering::Release);
+                                });
+                            })
+                            .detach();
+                        }),
+                    },
+                    StandaloneChoiceBtn {
+                        label: crate::t!("İptal"),
+                        primary: false,
+                        danger: false,
+                        run: std::rc::Rc::new(move |_, _| open_c.store(false, std::sync::atomic::Ordering::Release)),
+                    },
+                ],
+                on_cancel_win,
+                cx,
+            );
+        }
+    });
 }
 
 #[cfg(test)]

@@ -4639,6 +4639,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Şuraya taşı…", "Move to…"),
     ("Paylaşımı sürdür", "Resume seeding"),
     ("Çift tıkla: bu kategoriye kaydet veya yeni bağlantı indir", "Double-click: save selected here or download a new link into this category"),
+    ("Sağ tık menüsünde \"Bağlantıdan indir…\" göster", "Show \"Download from a link…\" in the folder menu"),
+    ("Klasör arka planına sağ tıklayınca bağlantı indirme seçeneğini gösterir", "Adds a \"Download from a link…\" item to the folder background right-click menu"),
     ("Aktif indirme durdurulsun mu?", "Stop active download?"),
     ("\"{name}\" şu anda indiriliyor. İndirmeyi durdurup dosyayı kalıcı olarak silmek istiyor musunuz?", "\"{name}\" is currently downloading. Stop the download and permanently delete the file?"),
     ("\"{name}\" şu anda indiriliyor. İndirmeyi durdurup dosyayı Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?", "\"{name}\" is currently downloading. Stop the download and move the file to the Recycle Bin?"),

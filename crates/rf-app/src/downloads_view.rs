@@ -36,11 +36,6 @@ const HISTORY: usize = 100;
 /// The piece map's cells.
 const MAP_CELLS: usize = 120;
 
-/// HyperDownload's ember (its logo's colour), for an unfinished file's icon in its folder.
-pub fn ember() -> Hsla {
-    rgb(0xff6a1a).into()
-}
-
 /// Brighter highlight derived from the active explorer accent color for the leading edge of active download segments.
 fn accent_hot(p: &Palette) -> Hsla {
     Hsla { l: (p.accent.l + 0.22).min(0.95), ..p.accent }

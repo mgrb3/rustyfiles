@@ -454,7 +454,9 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
     if v.question.is_some() {
         let cancel = {
             let ops = ops.clone();
-            icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
+            icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |window, cx| {
+                crate::status_center::request_cancel(&ops, id, Some(window.window_handle()), cx)
+            })
         };
         // the copy stands still until this is answered: a tinted bar, not a status line like the others (issue 95: the question
         // went unseen and the copy "would not begin"), and a warning's colour, sign and weight (issue 4288: it still did)
@@ -494,7 +496,9 @@ pub(crate) fn strip(ops: &Entity<Ops>, p: &Palette, avail: f32, window: AnyWindo
     };
     let cancel = {
         let ops = ops.clone();
-        icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(id, cx)))
+        icon_button(("strip-cancel", id as usize), p, L::X, t!("İptal"), move |window, cx| {
+            crate::status_center::request_cancel(&ops, id, Some(window.window_handle()), cx)
+        })
     };
     let chip = {
         let ops = ops.clone();
@@ -619,7 +623,9 @@ fn card(ops: &Entity<Ops>, p: &Palette, v: &OpView, chosen: crate::settings::Con
     let cancel = {
         let ops = ops.clone();
         let vid = v.id;
-        icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |_, cx| ops.update(cx, |o, cx| o.cancel_op(vid, cx)))
+        icon_button(("card-cancel", id), p, L::X, t!("İptal"), move |window, cx| {
+            crate::status_center::request_cancel(&ops, vid, Some(window.window_handle()), cx)
+        })
     };
     let green: Hsla = gpui::rgb(0x30D158).into();
     match v.stage {

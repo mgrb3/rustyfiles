@@ -3694,7 +3694,7 @@ impl FolderView {
                         row_icons.side,
                         e.link,
                         overlay,
-                    ), self.part_frac(ei))).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
+                    ), self.part_frac(ei), p.accent)).when_some(self.path_of(ei).and_then(|p| crate::tags::first_color(&p, cx)), |d, c| d.child(crate::tags::corner_dot(c, p.card_bg))))
                     .children(sync_mark)
                     .child(name_el)
                     .children(compare_marks.as_ref().and_then(|m| self.compare_mark_of(m, ei)).map(|m| compare::badge(m, vi)))
@@ -8154,7 +8154,7 @@ impl FolderView {
         };
         let overlay = self.overlay_of(ei, visual_px, cx);
         let e = &self.entries[ei as usize];
-        let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei));
+        let visual = download_marked(link_marked(visual, visual_px, e.link, overlay), self.part_frac(ei), p.accent);
         let sync_mark = sync_box(self.sync_icons(ei, vi, false, true, &p, cx));
         let e = &self.entries[ei as usize];
         // Settings › "Colour file names by type": the theme's colour for the name (issue 2324)
@@ -12386,7 +12386,7 @@ impl FolderView {
                             row_icons.side,
                             e.link,
                             overlay,
-                        ), self.part_frac(ei))).map(|d| if names_only {
+                        ), self.part_frac(ei), p.accent)).map(|d| if names_only {
                             Self::name_target(d, vi, ei, true, hover_select, hand, cx)
                         } else { d.into_any_element() }))
                         .child(name_el)
@@ -18122,7 +18122,7 @@ fn faded(icon: AnyElement, dim: bool, size: Pixels) -> AnyElement {
     div().flex().flex_shrink_0().size(size).items_center().justify_center().overflow_hidden().opacity(0.5).child(icon).into_any_element()
 }
 
-fn download_marked(icon: AnyElement, frac: Option<f32>) -> AnyElement {
+fn download_marked(icon: AnyElement, frac: Option<f32>, accent: Hsla) -> AnyElement {
     let Some(f) = frac else { return icon };
     div()
         .relative()
@@ -18137,7 +18137,7 @@ fn download_marked(icon: AnyElement, frac: Option<f32>) -> AnyElement {
                 .h(px(2.))
                 .rounded_full()
                 .bg(gpui::rgba(0x8080_8055))
-                .child(div().h_full().rounded_full().bg(crate::downloads_view::ember()).w(relative(f.clamp(0.02, 1.)))),
+                .child(div().h_full().rounded_full().bg(accent).w(relative(f.clamp(0.02, 1.)))),
         )
         .into_any_element()
 }

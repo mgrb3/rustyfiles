@@ -86,6 +86,9 @@ pub struct OpState {
     open_dest: Option<std::path::PathBuf>,
     /// What the undo stack's top must hold for this operation to be undone from its card: a path it made.
     undo_mark: Option<Arc<std::sync::Mutex<Option<std::path::PathBuf>>>>,
+    /// Optional confirmation hook run instead of immediately cancelling when the user clicks `×` on a running card.
+    /// Receives the preferred main browser window (never the `ScPopup` flyout window), or `None` when headless.
+    on_cancel: Option<std::rc::Rc<dyn Fn(Option<AnyWindowHandle>, &mut App)>>,
 }
 
 /// A question from the copy engine. The strip, card, or dialog can answer it.
@@ -134,6 +137,7 @@ impl OpState {
             paste_window: None,
             open_dest: None,
             undo_mark: None,
+            on_cancel: None,
         }
     }
 
@@ -284,11 +288,13 @@ impl Ops {
         if hours > 0 {
             let keep_for = Duration::from_secs(u64::from(hours) * 3600);
             self.ops.retain(|o| o.phase == OpPhase::Running || o.ended.is_none_or(|t| t.elapsed() < keep_for));
+            self.expanded.retain(|id| self.ops.iter().any(|o| o.id == *id));
         }
     }
 
     fn clear_finished(&mut self, cx: &mut Context<Self>) {
         self.ops.retain(|o| o.phase == OpPhase::Running);
+        self.expanded.retain(|id| self.ops.iter().any(|o| o.id == *id));
         self.unseen_failure = false;
         cx.notify();
     }
@@ -434,6 +440,7 @@ impl Ops {
     fn cancelled(&mut self, id: u64) -> Option<std::rc::Rc<std::cell::RefCell<Option<crate::conflict_dialog::Reply>>>> {
         let op = self.ops.iter_mut().find(|o| o.id == id)?;
         op.cancel.store(true, Ordering::Relaxed);
+        op.on_cancel = None;
         let q = op.question.take()?;
         let reply = q.reply.borrow_mut().take()?;
         let _ = reply.send(None);
@@ -1017,12 +1024,73 @@ pub fn set_live_action(cx: &mut App, id: u64, action: ResultAction) {
     });
 }
 
+/// Syncs a running operation's paused state from an external controller (such as HyperDownload).
+pub fn set_paused(cx: &mut App, id: u64, want: bool) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id && o.phase == OpPhase::Running) {
+            if op.paused.load(Ordering::Relaxed) != want {
+                op.paused.store(want, Ordering::Relaxed);
+                if want {
+                    op.stats.pause();
+                } else {
+                    let t = op.secs();
+                    op.stats.resume(t);
+                }
+                cx.notify();
+            }
+        }
+    });
+}
+
+/// Registers a custom cancel handler invoked when the user clicks `×` on a running Status Center card,
+/// bottom strip, or floating card (used by HyperDownload to show delete/stop confirmation on the main window).
+pub fn set_on_cancel(cx: &mut App, id: u64, f: impl Fn(Option<AnyWindowHandle>, &mut App) + 'static) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    let cb: std::rc::Rc<dyn Fn(Option<AnyWindowHandle>, &mut App)> = std::rc::Rc::new(f);
+    entity.update(cx, |ops, _| {
+        if let Some(op) = ops.ops.iter_mut().find(|o| o.id == id && o.phase == OpPhase::Running) {
+            op.on_cancel = Some(cb);
+        }
+    });
+}
+
+/// Routes a cancel click (`×`) from the flyout, bottom status strip, or floating card through `on_cancel` if present
+/// (closing the Status Center popup first and targeting a real main browser window so dialogs are never hidden on `ScPopup`).
+pub(crate) fn request_cancel(ops: &Entity<Ops>, id: u64, from_window: Option<AnyWindowHandle>, cx: &mut App) {
+    let (cb, owner) = {
+        let o = ops.read(cx);
+        let cb = o.ops.iter().find(|x| x.id == id && x.phase == OpPhase::Running).and_then(|x| x.on_cancel.clone());
+        (cb, o.owner)
+    };
+    if let Some(cb) = cb {
+        ops.update(cx, |o, cx| o.close(cx));
+        let browsers = crate::workspace::browser_windows(cx);
+        let target_window = owner
+            .filter(|w| browsers.iter().any(|b| b.window_id() == w.window_id()))
+            .or_else(|| from_window.filter(|w| browsers.iter().any(|b| b.window_id() == w.window_id())))
+            .or_else(|| browsers.first().copied());
+        cx.defer(move |cx| cb(target_window, cx));
+    } else {
+        ops.update(cx, |o, cx| o.cancel_op(id, cx));
+    }
+}
+
+/// Programmatically cancels running operation `id` (called after an `on_cancel` confirmation succeeds).
+pub fn cancel_op_by_id(cx: &mut App, id: u64) {
+    let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
+    entity.update(cx, |ops, cx| {
+        ops.cancel_op(id, cx);
+    });
+}
+
 /// Takes a finished operation off the list (an automatic run that found nothing to do should
 /// not leave a row behind).
 pub fn remove(cx: &mut App, id: u64) {
     let Some(entity) = cx.try_global::<OpsGlobal>().map(|g| g.0.clone()) else { return };
     entity.update(cx, |ops, cx| {
         ops.ops.retain(|o| o.id != id || o.phase == OpPhase::Running);
+        ops.expanded.retain(|eid| ops.ops.iter().any(|o| o.id == *eid));
         cx.notify();
     });
 }
@@ -3071,12 +3139,13 @@ fn render_op(ops: &Entity<Ops>, op: &OpState, p: &Palette, cx: &App) -> AnyEleme
                 })
                 .hover(|s| s.bg(p.pressed))
                 .child(Icon::new(L::X).size(icon::XS))
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     if running {
-                        ops_e.update(cx, |o, cx| o.cancel_op(op_id, cx));
+                        request_cancel(&ops_e, op_id, Some(window.window_handle()), cx);
                     } else {
                         ops_e.update(cx, |o, cx| {
                             o.ops.retain(|x| x.id != op_id);
+                            o.expanded.remove(&op_id);
                             cx.notify();
                         })
                     }

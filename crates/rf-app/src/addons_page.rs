@@ -1908,6 +1908,16 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                     |s, v| s.hd_recycle_bin_action = v,
                 ),
             ));
+            let ctx_menu = cx.global::<crate::settings::Settings>().hd_context_menu;
+            out.push(card(
+                p,
+                L::Download,
+                t!("Sağ tık menüsünde \"Bağlantıdan indir…\" göster"),
+                Some(t!("Klasör arka planına sağ tıklayınca bağlantı indirme seçeneğini gösterir")),
+                crate::settings_view::switch("hd-context-menu", p, ctx_menu, move |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_context_menu = !s.hd_context_menu);
+                }),
+            ));
             let auto_extract = cx.global::<crate::settings::Settings>().hd_auto_extract;
             out.push(card(
                 p,
