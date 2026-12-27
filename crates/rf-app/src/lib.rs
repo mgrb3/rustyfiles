@@ -56,6 +56,7 @@ mod addons_page;
 mod hyperdownload;
 #[cfg(windows)]
 mod hyperdrive;
+mod hd_categories;
 mod hd_history;
 mod downloads_view;
 mod archive_dialog;

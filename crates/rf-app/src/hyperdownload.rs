@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::{AppContext as _, Focusable as _};
 use serde_json::{Value, json};
 
 pub const ID: &str = "hyperdownload";
@@ -290,6 +291,87 @@ pub fn follow(gid: String, cx: &mut gpui::App) {
     download_source(Source::Follow(gid), dir, cx)
 }
 
+pub fn is_extractable_archive(path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" | "tbz2" | "txz")
+}
+
+/// Moves a file to the Recycle Bin. What the quick way does not take (a drive that is not NTFS) goes through Windows, which asks
+/// before it deletes anything for good.
+fn to_the_bin(p: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // (hyperdownload's folder may be written with `/`, and the bin's record must name the place as Windows writes it)
+        let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+        let tracker = Arc::new(rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let left = rf_win::fastrecycle::recycle(std::slice::from_ref(&p), &tracker);
+        if !left.is_empty() {
+            rf_win::fileops::delete_tracked(&left, false, tracker).map_err(|e| format!("{e:#}"))?;
+        }
+        if std::fs::symlink_metadata(&p).is_err() { Ok(()) } else { Err("the Recycle Bin did not take it".into()) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("no Recycle Bin".into())
+    }
+}
+
+/// Extracts `path` in the background when effective auto-extract is enabled for `category_id`.
+/// Never recycles files belonging to a torrent (even if `recycle_after` is true).
+pub fn maybe_auto_extract(path: PathBuf, is_torrent: bool, category_id: Option<String>, cx: &mut gpui::App) {
+    if !is_extractable_archive(&path) {
+        return;
+    }
+    let (global_on, recycle_after) = {
+        let s = cx.global::<crate::settings::Settings>();
+        (s.hd_auto_extract, s.hd_auto_extract_recycle)
+    };
+    let effective = category_id
+        .as_deref()
+        .and_then(|cid| crate::hd_categories::load_arc().find(cid).and_then(|c| c.auto_extract))
+        .unwrap_or(global_on);
+    if !effective {
+        return;
+    }
+    cx.background_executor()
+        .spawn(async move {
+            if !path.is_file() {
+                return;
+            }
+            // Skip password-protected archives cleanly.
+            if matches!(rf_archive::needs_password(&path), Ok(true)) {
+                log::info!("auto-extract skipped (password required): {}", path.display());
+                return;
+            }
+            // Skip multi-volume sets where any part is missing.
+            let vols = rf_archive::volume_set(&path);
+            if vols.len() > 1 && vols.iter().any(|p| !p.is_file()) {
+                log::info!("auto-extract skipped (incomplete multi-volume set): {}", path.display());
+                return;
+            }
+            let Some(parent) = path.parent() else { return };
+            let opts = rf_archive::Options { max_bytes: Some(16u64 << 30), ..Default::default() };
+            match rf_archive::extract_smart_with(&path, parent, &opts, &mut |_| {}, &|| false) {
+                Ok((_, dest)) => {
+                    log::info!("auto-extracted {} -> {}", path.display(), dest.display());
+                    if recycle_after && !is_torrent {
+                        let to_bin = if vols.len() > 1 { vols } else { vec![path.clone()] };
+                        for p in &to_bin {
+                            if let Err(e) = to_the_bin(p) {
+                                log::warn!("{}: {e}", p.display());
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    log::warn!("auto-extract failed for {}: {e:#}", path.display());
+                }
+            }
+        })
+        .detach();
+}
+
 /// Where the browsers' downloads go: the folder chosen in Settings › Add-ons, else the Downloads folder.
 pub fn download_folder(s: &crate::settings::Settings) -> Option<PathBuf> {
     let chosen = s.hd_downloads.trim();
@@ -300,7 +382,7 @@ pub fn download_folder(s: &crate::settings::Settings) -> Option<PathBuf> {
 }
 
 /// Where the add-on keeps its lists, its torrent session and `rpc.json`.
-fn data_dir() -> Option<PathBuf> {
+pub(crate) fn data_dir() -> Option<PathBuf> {
     crate::settings::local_data_dir().map(|d| d.join("hyperdownload"))
 }
 
@@ -367,21 +449,347 @@ pub fn running() -> Option<Rpc> {
     read_rpc(&data_dir()?).filter(answers)
 }
 
-/// "Bağlantıdan indir…": asks for a link (one on the clipboard is filled in) and downloads it into `dir` with HyperDownload.
-pub fn ask_link(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
-    use crate::prompt::{Button, Kind};
-    let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
-    crate::prompt::show(
-        crate::t!("Bağlantıdan indir"),
-        Some(format!("{} {}", crate::t!("Dosya bu klasöre indirilir:"), dir.display())),
-        Some((initial, "https://… / magnet:?…".to_string())),
-        vec![
-            Button::new(crate::t!("İndir"), Kind::Primary, move |text, _, cx| {
-                let url = text.unwrap_or_default().trim().to_string();
-                if !is_link(&url) {
-                    return Err(crate::t!("Bir http, https ya da magnet bağlantısı yazın").to_string());
+/// Parses one or more links (one per line), each optionally followed by ` sha256:<hex>`.
+pub(crate) fn parse_link_lines(text: &str) -> Result<Vec<(String, Option<String>)>, String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(url) = parts.next() else { continue };
+        if !is_link(url) {
+            return Err(format!("{}: {}", crate::t!("Bir http, https ya da magnet bağlantısı yazın"), url));
+        }
+        let mut sha256 = None;
+        for extra in parts {
+            if let Some(h) = extra.strip_prefix("sha256:").or_else(|| extra.strip_prefix("SHA256:")) {
+                let h = h.trim();
+                if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("SHA-256 must be 64 hex characters".to_string());
                 }
-                download(url, dir.clone(), cx);
+                sha256 = Some(h.to_ascii_lowercase());
+            } else {
+                return Err(format!("Unexpected option on line: {extra}"));
+            }
+        }
+        out.push((url.to_string(), sha256));
+    }
+    if out.is_empty() {
+        return Err(crate::t!("Bir http, https ya da magnet bağlantısı yazın").to_string());
+    }
+    Ok(out)
+}
+
+/// "Bağlantıdan indir…": asks for one or more links (one per line, optional ` sha256:<64-hex>`), filling in clipboard URL if present.
+pub fn ask_link(dir: PathBuf, window: &mut gpui::Window, cx: &mut gpui::App) {
+    ask_link_for_category(dir, None, window, cx)
+}
+
+/// The category a pasted link belongs to: its site first, then a word in its name, then its file type. Pure.
+fn category_of_link<'a>(store: &'a crate::hd_categories::Store, url: &str) -> Option<&'a crate::hd_categories::Category> {
+    if !is_link(url) {
+        return None;
+    }
+    let name = label_of(url);
+    store.match_url(url).or_else(|| store.match_keyword(&name).map(|(c, _)| c)).or_else(|| store.match_extension(&name))
+}
+
+struct LinkForm {
+    textarea: gpui::Entity<rf_ui::input::InputState>,
+    default_dir: PathBuf,
+    custom_dir: Option<PathBuf>,
+    categories: Vec<crate::hd_categories::Category>,
+    selected_cat: Option<String>,
+    user_picked_cat: bool,
+    error: Option<gpui::SharedString>,
+    _sub: gpui::Subscription,
+}
+
+impl LinkForm {
+    fn match_url_in_text(categories: &crate::hd_categories::Store, text: &str) -> Option<String> {
+        text.lines().filter_map(|l| l.split_whitespace().next()).find_map(|u| category_of_link(categories, u).map(|c| c.id.clone()))
+    }
+
+    fn new(
+        initial: String,
+        default_dir: PathBuf,
+        initial_category: Option<String>,
+        window: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> Self {
+        use rf_ui::input::{InputEvent, InputState};
+        let store = crate::hd_categories::load_arc();
+        let categories = store.categories.clone();
+        let explicit_cat = initial_category.filter(|id| categories.iter().any(|c| &c.id == id));
+        let user_picked_cat = explicit_cat.is_some();
+        let selected_cat = explicit_cat.or_else(|| Self::match_url_in_text(&store, &initial));
+        let textarea = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).auto_grow(2, 8).placeholder("https://… / magnet:?…");
+            s.set_value(initial, window, cx);
+            s
+        });
+        let sub = cx.subscribe_in(&textarea, window, move |this: &mut Self, state, ev: &InputEvent, _window, cx| {
+            if let InputEvent::Change = ev {
+                let mut changed = this.error.take().is_some();
+                if !this.user_picked_cat {
+                    let text = state.read(cx).value().to_string();
+                    let auto = Self::match_url_in_text(&store, &text);
+                    if auto != this.selected_cat {
+                        this.selected_cat = auto;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            }
+        });
+        Self { textarea, default_dir, custom_dir: None, categories, selected_cat, user_picked_cat, error: None, _sub: sub }
+    }
+
+    fn effective_dir(&self) -> (PathBuf, bool) {
+        if let Some(ref d) = self.custom_dir {
+            return (d.clone(), true);
+        }
+        if let Some(f) = self
+            .selected_cat
+            .as_deref()
+            .and_then(|id| self.categories.iter().find(|c| c.id == id))
+            .and_then(|c| c.folder.clone())
+        {
+            return (f, true);
+        }
+        (self.default_dir.clone(), false)
+    }
+
+    fn has_keys(&self, window: &gpui::Window, cx: &gpui::App) -> bool {
+        self.textarea.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn enter(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        self.textarea.update(cx, |s, cx| s.focus(window, cx));
+    }
+}
+
+impl gpui::Render for LinkForm {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use rf_ui::IconName as L;
+        use rf_ui::{Icon, h_flex, v_flex};
+        use rf_ui::FluentBuilder as _;
+        use gpui::*;
+
+        let p = crate::theme::Palette::for_window(window);
+        let (eff_dir, _) = self.effective_dir();
+        let hover = p.hover;
+        let btn_hover = p.dialog_button_hover();
+        let btn_pressed = p.dialog_button_pressed();
+        v_flex()
+            .gap_3()
+            .child(div().text_xs().text_color(p.text_secondary).child(crate::t!("Her satıra bir bağlantı (isteğe bağlı: boşluk + sha256:<hex>).")))
+            .child(crate::text_menu::textarea(&self.textarea, &p, Some(if self.error.is_some() { p.danger } else { p.accent })))
+            .children(self.error.clone().map(|e| div().text_xs().text_color(p.danger).child(e)))
+            .when(!self.categories.is_empty(), |d| {
+                let none_on = self.selected_cat.is_none();
+                let mut bar = h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .id("link-cat-none")
+                            .h(px(24.))
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if none_on { p.accent.opacity(0.65) } else { p.divider })
+                            .bg(if none_on { p.accent.opacity(0.14) } else { transparent_black() })
+                            .text_xs()
+                            .text_color(if none_on { p.accent } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(crate::t!("Yok"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_cat = None;
+                                this.custom_dir = None;
+                                this.user_picked_cat = true;
+                                cx.notify();
+                            })),
+                    );
+                for (ci, cat) in self.categories.iter().enumerate() {
+                    let active = self.selected_cat.as_deref() == Some(cat.id.as_str());
+                    let c_hsla = crate::hd_categories::color_hsla(cat.color);
+                    let id = cat.id.clone();
+                    bar = bar.child(
+                        h_flex()
+                            .id(("link-cat", ci))
+                            .h(px(24.))
+                            .px_2p5()
+                            .gap_1p5()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if active { c_hsla.opacity(0.8) } else { c_hsla.opacity(0.32) })
+                            .bg(if active { c_hsla.opacity(0.22) } else { c_hsla.opacity(0.07) })
+                            .text_xs()
+                            .text_color(if active { c_hsla } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(c_hsla.opacity(0.18)))
+                            .child(div().size(px(8.)).rounded_full().bg(c_hsla).flex_shrink_0())
+                            .child(cat.name.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_cat = Some(id.clone());
+                                this.custom_dir = None;
+                                this.user_picked_cat = true;
+                                cx.notify();
+                            })),
+                    );
+                }
+                d.child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(p.text_secondary).child(crate::t!("Kategori")))
+                        .child(bar),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(crate::t!("Kaydetme konumu:")))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(crate::theme::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.content_bg)
+                                    .child(Icon::new(L::Folder).size(px(14.)).text_color(p.text_secondary))
+                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(p.text).child(eff_dir.display().to_string())),
+                            )
+                            .child(
+                                h_flex()
+                                    .id("link-pick-dir")
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .rounded(crate::theme::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.hover)
+                                    .text_xs()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(btn_hover))
+                                    .active(move |s| s.bg(btn_pressed))
+                                    .child(Icon::new(L::FolderOpen).size(px(13.)).text_color(p.text_secondary))
+                                    .child(crate::t!("Klasör seç…"))
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        let weak = cx.entity().downgrade();
+                                        let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+                                        rf_win::sta::run(move |owner| {
+                                            let _ = tx.send(rf_win::dialogs::pick(owner, crate::t!("İndirmenin kaydedileceği klasörü seçin"), rf_win::dialogs::Pick::Folder));
+                                        });
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                if let Ok(Some(picked)) = rx.await {
+                                                    let _ = cx.update(|_, cx| {
+                                                        let _ = weak.update(cx, |f, cx| {
+                                                            f.custom_dir = Some(picked);
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// Same as [`ask_link`], automatically tagging started downloads with `category_id` when provided.
+pub fn ask_link_for_category(dir: PathBuf, category_id: Option<String>, window: &mut gpui::Window, cx: &mut gpui::App) {
+    use crate::prompt::{Body, Button, Kind};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
+    let cat_title = category_id
+        .as_deref()
+        .and_then(|id| crate::hd_categories::load_arc().find(id).map(|c| c.name.clone()));
+    let title = match cat_title {
+        Some(name) => format!("{} ({name})", crate::t!("Bağlantıdan indir")),
+        None => crate::t!("Bağlantıdan indir").to_string(),
+    };
+    let default_dir = if category_id.is_some() {
+        download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_else(|| dir.clone())
+    } else {
+        dir
+    };
+    let form: Rc<RefCell<Option<gpui::WeakEntity<LinkForm>>>> = Rc::default();
+    let made = form.clone();
+    let body: crate::prompt::MakeBody = Box::new(move |_submit, window, cx| {
+        let view = cx.new(|cx| LinkForm::new(initial, default_dir, category_id, window, cx));
+        *made.borrow_mut() = Some(view.downgrade());
+        let (keys, enter) = (view.clone(), view.clone());
+        Body {
+            view: view.into(),
+            has_keys: Rc::new(move |window, cx| keys.read(cx).has_keys(window, cx)),
+            enter: Rc::new(move |_, window, cx| enter.update(cx, |f, cx| f.enter(window, cx))),
+        }
+    });
+    crate::prompt::show_form(
+        title,
+        None,
+        body,
+        vec![
+            Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
+                let Some(view) = form.borrow().as_ref().and_then(gpui::WeakEntity::upgrade) else { return Ok(()) };
+                let (text, eff_dir, chosen_cat, user_picked, has_custom_dir) = view.read_with(cx, |f, cx| {
+                    let (d, _) = f.effective_dir();
+                    (f.textarea.read(cx).value().to_string(), d, f.selected_cat.clone(), f.user_picked_cat, f.custom_dir.is_some())
+                });
+                let entries = match parse_link_lines(&text) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        view.update(cx, |f, cx| {
+                            f.error = Some(err.into());
+                            cx.notify();
+                        });
+                        return Err(String::new());
+                    }
+                };
+                if entries.len() == 1 {
+                    let (u, sha) = entries.into_iter().next().unwrap();
+                    download_checked_with_category(u, sha, chosen_cat, eff_dir, cx);
+                } else {
+                    let cat_store = crate::hd_categories::load_arc();
+                    for (u, sha) in entries {
+                        let (cat_id, target_dir) = if user_picked {
+                            (chosen_cat.clone(), eff_dir.clone())
+                        } else if let Some(c) = category_of_link(&cat_store, &u) {
+                            let d = if has_custom_dir { eff_dir.clone() } else { c.folder.clone().unwrap_or_else(|| eff_dir.clone()) };
+                            (Some(c.id.clone()), d)
+                        } else {
+                            (chosen_cat.clone(), eff_dir.clone())
+                        };
+                        download_checked_with_category(u, sha, cat_id, target_dir, cx);
+                    }
+                }
                 Ok(())
             }),
             Button::cancel(),
@@ -584,17 +992,390 @@ pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
     });
 }
 
-/// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
-pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
-    download_source(Source::Link(url), dir, cx)
+/// CON, NUL, COM1 and the like: no file can have such a name.
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let first = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    matches!(first.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || (first.len() == 4
+            && (first.starts_with("COM") || first.starts_with("LPT"))
+            && first.as_bytes()[3].is_ascii_digit())
 }
 
-/// A `.torrent` file's download, into `dir`.
+/// Extracts a single safe Windows filename component (rejecting `/`, `\`, `:`, `..`, `.`, trailing dots/spaces,
+/// reserved device names, and control characters).
+pub(crate) fn safe_filename_component(raw: &str) -> Option<String> {
+    use std::path::Component;
+    let s = raw.trim();
+    if s.is_empty()
+        || s == "."
+        || s == ".."
+        || s != s.trim_end_matches(['.', ' '])
+        || is_windows_reserved_device_name(s)
+        || s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return None;
+    }
+    let mut comps = Path::new(s).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn bencode_read_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let colon = b.get(*pos..)?.iter().position(|&c| c == b':')?;
+    let len_s = std::str::from_utf8(b.get(*pos..*pos + colon)?).ok()?;
+    let len: usize = len_s.parse().ok()?;
+    let start = *pos + colon + 1;
+    let end = start.checked_add(len)?;
+    let slice = b.get(start..end)?;
+    *pos = end;
+    Some(slice)
+}
+
+fn bencode_skip(b: &[u8], pos: &mut usize, depth: usize) -> Option<()> {
+    if depth > 16 {
+        return None;
+    }
+    match *b.get(*pos)? {
+        b'i' => {
+            *pos += 1;
+            let end = b.get(*pos..)?.iter().position(|&c| c == b'e')?;
+            *pos += end + 1;
+            Some(())
+        }
+        b'l' => {
+            *pos += 1;
+            while *b.get(*pos)? != b'e' {
+                bencode_skip(b, pos, depth + 1)?;
+            }
+            *pos += 1;
+            Some(())
+        }
+        b'd' => {
+            *pos += 1;
+            while *b.get(*pos)? != b'e' {
+                let _ = bencode_read_bytes(b, pos)?;
+                bencode_skip(b, pos, depth + 1)?;
+            }
+            *pos += 1;
+            Some(())
+        }
+        b'0'..=b'9' => {
+            let _ = bencode_read_bytes(b, pos)?;
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn bencode_read_int(b: &[u8], pos: &mut usize) -> Option<i64> {
+    if *b.get(*pos)? != b'i' {
+        return None;
+    }
+    *pos += 1;
+    let end = b.get(*pos..)?.iter().position(|&c| c == b'e')?;
+    let s = std::str::from_utf8(b.get(*pos..*pos + end)?).ok()?;
+    let val: i64 = s.parse().ok()?;
+    *pos += end + 1;
+    Some(val)
+}
+
+fn bencode_read_path_list(b: &[u8], pos: &mut usize) -> Option<String> {
+    const MAX_PATH_DEPTH: usize = 64;
+    if *b.get(*pos)? != b'l' {
+        return None;
+    }
+    *pos += 1;
+    let mut segs = Vec::new();
+    let mut valid = true;
+    while *b.get(*pos)? != b'e' {
+        // Always consume the full list through `'e'` even if a legacy `path` segment is non-UTF-8
+        // so sibling `path.utf-8` entries can still be parsed cleanly.
+        let raw = bencode_read_bytes(b, pos)?;
+        match std::str::from_utf8(raw) {
+            Ok(seg) => {
+                if !seg.is_empty() {
+                    if segs.len() >= MAX_PATH_DEPTH {
+                        valid = false;
+                    } else if let Some(clean) = safe_filename_component(seg) {
+                        segs.push(clean);
+                    } else {
+                        valid = false;
+                    }
+                }
+            }
+            Err(_) => valid = false,
+        }
+    }
+    *pos += 1;
+    (valid && !segs.is_empty()).then(|| segs.join("/"))
+}
+
+/// Bounds-checked local bencode parser extracting `(torrent_name, vec![(path, bytes)])` from a `.torrent` file
+/// so multi-file torrent choosers open instantly without waiting for `hyperdownload.exe` / `librqbit`.
+pub(crate) fn torrent_file_list(data: &[u8]) -> Option<(String, Vec<(String, u64)>)> {
+    let mut pos = 0;
+    if *data.get(pos)? != b'd' {
+        return None;
+    }
+    pos += 1;
+    while *data.get(pos)? != b'e' {
+        let key = bencode_read_bytes(data, &mut pos)?;
+        if key == b"info" {
+            if *data.get(pos)? != b'd' {
+                return None;
+            }
+            pos += 1;
+            let mut plain_name = None;
+            let mut utf8_name = None;
+            let mut single_len = None;
+            let mut files = Vec::new();
+            let mut has_files = false;
+            while *data.get(pos)? != b'e' {
+                let ik = bencode_read_bytes(data, &mut pos)?;
+                match ik {
+                    b"name.utf-8" => {
+                        utf8_name = std::str::from_utf8(bencode_read_bytes(data, &mut pos)?).ok().map(str::to_string);
+                    }
+                    b"name" => {
+                        plain_name = std::str::from_utf8(bencode_read_bytes(data, &mut pos)?).ok().map(str::to_string);
+                    }
+                    b"length" => {
+                        single_len = bencode_read_int(data, &mut pos).and_then(|v| u64::try_from(v).ok());
+                    }
+                    b"files" => {
+                        if *data.get(pos)? != b'l' {
+                            return None;
+                        }
+                        has_files = true;
+                        pos += 1;
+                        while *data.get(pos)? != b'e' {
+                            if *data.get(pos)? != b'd' {
+                                return None;
+                            }
+                            pos += 1;
+                            let mut len = 0u64;
+                            let mut plain_path = None;
+                            let mut utf8_path = None;
+                            while *data.get(pos)? != b'e' {
+                                let fk = bencode_read_bytes(data, &mut pos)?;
+                                match fk {
+                                    b"length" => {
+                                        len = bencode_read_int(data, &mut pos).and_then(|v| u64::try_from(v).ok())?;
+                                    }
+                                    b"path.utf-8" => {
+                                        utf8_path = bencode_read_path_list(data, &mut pos);
+                                    }
+                                    b"path" => {
+                                        plain_path = bencode_read_path_list(data, &mut pos);
+                                    }
+                                    _ => {
+                                        bencode_skip(data, &mut pos, 2)?;
+                                    }
+                                }
+                            }
+                            pos += 1;
+                            let p = utf8_path.or(plain_path)?;
+                            if files.len() >= 100_000 {
+                                return None;
+                            }
+                            files.push((p, len));
+                        }
+                        pos += 1;
+                    }
+                    _ => {
+                        bencode_skip(data, &mut pos, 1)?;
+                    }
+                }
+            }
+            let name = utf8_name.or(plain_name).and_then(|n| safe_filename_component(&n))?;
+            if has_files && !files.is_empty() {
+                return Some((name, files));
+            }
+            if let Some(len) = single_len {
+                return Some((name.clone(), vec![(name, len)]));
+            }
+            return None;
+        }
+        bencode_skip(data, &mut pos, 1)?;
+    }
+    None
+}
+
+/// Reads `HostUrl=` and `ReferrerUrl=` from a downloaded `.torrent` file's NTFS `:Zone.Identifier` stream.
+#[cfg(windows)]
+fn read_zone_identifier_urls(path: &Path) -> Vec<String> {
+    use std::io::Read;
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    let Ok(f) = std::fs::File::open(stream) else { return Vec::new() };
+    let mut buf = Vec::new();
+    if f.take(16 * 1024).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        let val = l.strip_prefix("HostUrl=").or_else(|| l.strip_prefix("ReferrerUrl="));
+        if let Some(v) = val.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn read_zone_identifier_urls(_path: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+/// Extracts top-level HTTP/HTTPS/UDP URLs (`comment`, `announce`, `announce-list`, `url-list`) from a `.torrent` bencode.
+fn torrent_bencode_urls(data: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let push_if_url = |raw: &[u8], out: &mut Vec<String>| {
+        let Ok(s) = std::str::from_utf8(raw) else { return };
+        let t = s.trim();
+        if t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+            || t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("udp://"))
+        {
+            out.push(t.to_string());
+        }
+    };
+    let mut pos = 0;
+    if data.get(pos) != Some(&b'd') {
+        return out;
+    }
+    pos += 1;
+    while let Some(&ch) = data.get(pos) {
+        if ch == b'e' {
+            break;
+        }
+        let Some(key) = bencode_read_bytes(data, &mut pos) else { break };
+        match key {
+            b"comment" | b"announce" => {
+                if let Some(val) = bencode_read_bytes(data, &mut pos) {
+                    push_if_url(val, &mut out);
+                } else {
+                    break;
+                }
+            }
+            b"announce-list" => {
+                if data.get(pos) != Some(&b'l') {
+                    if bencode_skip(data, &mut pos, 1).is_none() {
+                        break;
+                    }
+                    continue;
+                }
+                pos += 1;
+                while let Some(&t) = data.get(pos) {
+                    if t == b'e' {
+                        pos += 1;
+                        break;
+                    }
+                    if t == b'l' {
+                        pos += 1;
+                        while let Some(&u) = data.get(pos) {
+                            if u == b'e' {
+                                pos += 1;
+                                break;
+                            }
+                            if let Some(val) = bencode_read_bytes(data, &mut pos) {
+                                push_if_url(val, &mut out);
+                            } else if bencode_skip(data, &mut pos, 2).is_none() {
+                                return out;
+                            }
+                        }
+                    } else if bencode_skip(data, &mut pos, 2).is_none() {
+                        return out;
+                    }
+                }
+            }
+            b"url-list" => match data.get(pos).copied() {
+                Some(b'l') => {
+                    pos += 1;
+                    while let Some(&u) = data.get(pos) {
+                        if u == b'e' {
+                            pos += 1;
+                            break;
+                        }
+                        if let Some(val) = bencode_read_bytes(data, &mut pos) {
+                            push_if_url(val, &mut out);
+                        } else if bencode_skip(data, &mut pos, 2).is_none() {
+                            return out;
+                        }
+                    }
+                }
+                Some(b'0'..=b'9') => {
+                    if let Some(val) = bencode_read_bytes(data, &mut pos) {
+                        push_if_url(val, &mut out);
+                    } else {
+                        break;
+                    }
+                }
+                _ => {
+                    if bencode_skip(data, &mut pos, 1).is_none() {
+                        break;
+                    }
+                }
+            },
+            _ => {
+                if bencode_skip(data, &mut pos, 1).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
+pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
+    // (its category by the link: the folder was chosen by hand and stays)
+    let category = category_of_link(&crate::hd_categories::load_arc(), &url).map(|c| c.id.clone());
+    download_checked_with_category(url, None, category, dir, cx)
+}
+
+/// Downloads `url` into `dir`, tagging it with `category_id` and optionally verifying `sha256`.
+pub fn download_checked_with_category(url: String, sha256: Option<String>, category_id: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
+    download_tagged(Source::Link(url), sha256, category_id, dir, cx);
+}
+
+/// Downloads a `.torrent` file: into the folder of the category that fits where it came from, its name, or its largest file.
 pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
-    download_source(Source::TorrentFile(file), dir, cx)
+    let look = file.clone();
+    cx.spawn(async move |cx| {
+        let cat = cx.background_executor().spawn(async move { category_of_torrent(&look) }).await;
+        cx.update(|cx| {
+            let to = cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
+            download_tagged(Source::TorrentFile(file), None, cat.map(|c| c.id), to, cx);
+        });
+    })
+    .detach();
+}
+
+fn category_of_torrent(file: &Path) -> Option<crate::hd_categories::Category> {
+    let bytes = std::fs::read(file).unwrap_or_default();
+    let mut urls = read_zone_identifier_urls(file);
+    urls.extend(torrent_bencode_urls(&bytes));
+    let store = crate::hd_categories::load_arc();
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let (name, files) = torrent_file_list(&bytes).unwrap_or_default();
+    store
+        .match_any_url(&refs)
+        .or_else(|| store.match_keyword(&name).map(|(c, _)| c))
+        .or_else(|| files.iter().max_by_key(|(_, len)| *len).and_then(|(path, _)| store.match_extension(path)))
+        .cloned()
 }
 
 pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
+    download_tagged(source, None, None, dir, cx)
+}
+
+/// [`download_source`] in a category (`hd_categories`), which the finished file keeps, and checked against `sha256` when there is one.
+fn download_tagged(source: Source, sha256: Option<String>, category: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
     let label = match &source {
         Source::Link(u) => label_of(u),
         Source::TorrentFile(p) => p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -635,6 +1416,9 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
     })
     .detach();
     let card_of_thread = card.clone();
+    // the finished file and its category, for `maybe_auto_extract`
+    let unpack: Arc<std::sync::Mutex<Option<(PathBuf, bool, Option<String>)>>> = Arc::default();
+    let unpack_thread = unpack.clone();
     // (read here, on the interface thread: the download's own thread has no settings of its own)
     let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
     let id = crate::status_center::start_with_id(
@@ -647,7 +1431,10 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 Err(Unavailable::NotInstalled) => anyhow::bail!("{}", crate::t!("hyperdownload kurulu değil: Ayarlar › Eklentiler'den kurabilirsiniz")),
                 Err(Unavailable::NoAnswer(e)) => anyhow::bail!("{e}"),
             };
-            let options = json!({ "dir": dir.display().to_string() });
+            let mut options = json!({ "dir": dir.display().to_string() });
+            if let Some(h) = &sha256 {
+                options["checksum"] = json!(format!("sha-256={h}"));
+            }
             let gid = match &source {
                 Source::Link(u) => rpc.call("aria2.addUri", vec![json!([u]), options]),
                 Source::TorrentFile(p) => {
@@ -658,6 +1445,11 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
             }
             .map_err(anyhow::Error::msg)?;
             let gid = gid.as_str().unwrap_or_default().to_string();
+            // (a magnet, or a torrent whose files were chosen, runs under another GID later: its category goes with it)
+            let mut tagged = gid.clone();
+            if let Some(id) = &category {
+                crate::hd_categories::assign_gid(&gid, Some(id));
+            }
             let mut paused = false;
             let mut asked = false;
             let mut offered = false;
@@ -699,6 +1491,10 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                 };
                 silent = None;
                 let s = seen(&v);
+                if let Some(live) = v.get("gid").and_then(Value::as_str).filter(|g| !g.is_empty() && *g != tagged) {
+                    crate::hd_categories::rename_gid(&tagged, live);
+                    tagged = live.to_string();
+                }
                 t.bytes.set(s.done, s.total.max(s.done));
                 // the card shows this same speed as the Downloads page (issue 5687)
                 t.bytes.report_speed(s.speed);
@@ -803,6 +1599,8 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
                             torrent_notice(&gid, crate::t!("Torrent indirildi"), tname.as_deref().unwrap_or_default(), None, Some(place.clone()));
                         }
                         if let Some(place) = place {
+                            let filed = crate::hd_categories::carry_gid_to_path(&tagged, &place).or_else(|| category.clone());
+                            *unpack_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some((place.clone(), torrent, filed));
                             let name = if torrent { tname.unwrap_or_default() } else { place.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
                             crate::hd_history::record(crate::hd_history::Entry {
                                 name,
@@ -828,7 +1626,10 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
         },
         Some(Box::new(move |_ok, cx| {
             // (the folder the file came into shows it at once: it is watched, as after a copy)
-            let _ = (&shown_dir, cx);
+            let _ = &shown_dir;
+            if let Some((place, torrent, filed)) = unpack.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                maybe_auto_extract(place, torrent, filed, cx);
+            }
         })),
     );
     card.store(id, std::sync::atomic::Ordering::Relaxed);
@@ -933,6 +1734,29 @@ mod tests {
         assert_eq!(super::opera_name("Opera", Path::new(r"D:\Browsers\OperaGX\opera.exe")), "Opera GX");
         assert_eq!(super::opera_name("Opera", Path::new(r"C:\Users\a\AppData\Local\Programs\Opera\opera.exe")), "Opera");
         assert_eq!(super::opera_name("Vivaldi", Path::new(r"D:\Opera GX\vivaldi.exe")), "Vivaldi");
+    }
+
+    #[test]
+    fn link_lines_parse_bulk_and_optional_sha256() {
+        let h = "a".repeat(64);
+        let parsed = parse_link_lines(&format!("https://example.com/a.zip\n  https://example.com/b.iso sha256:{h}\n")).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0], ("https://example.com/a.zip".into(), None));
+        assert_eq!(parsed[1], ("https://example.com/b.iso".into(), Some(h)));
+        assert!(parse_link_lines("https://example.com/a.zip sha256:bad").is_err());
+        assert!(parse_link_lines("   ").is_err());
+    }
+
+    #[test]
+    fn a_pasted_link_finds_its_category_by_site_then_by_file_type() {
+        let mut store = crate::hd_categories::Store::default_seeded();
+        let of = |s: &crate::hd_categories::Store, u: &str| super::category_of_link(s, u).map(|c| c.id.clone());
+        assert_eq!(of(&store, "https://example.com/a/film.mkv?x=1").as_deref(), Some("videos"));
+        assert_eq!(of(&store, "https://example.com/page"), None);
+        assert_eq!(of(&store, "film.mkv"), None, "half a link is not one yet");
+        let music = store.categories.iter_mut().find(|c| c.id == "music").unwrap();
+        music.urls.push("example.com".into());
+        assert_eq!(of(&store, "https://example.com/a/film.mkv").as_deref(), Some("music"), "the site comes before the file type");
     }
 
     #[test]

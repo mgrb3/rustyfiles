@@ -2163,6 +2163,12 @@ pub struct Settings {
     /// With a hyperdownload that has a window of its own: its sidebar row opens rustyfiles' Downloads page instead (off: the owner
     /// chose hyperdownload's own window, 2026-12-24; the page stays for whoever prefers it).
     pub hd_downloads_in_tab: bool,
+    /// Automatically extract supported archives when a download finishes.
+    #[serde(default)]
+    pub hd_auto_extract: bool,
+    /// Move the original archive to Recycle Bin after successful auto-extraction (direct downloads only).
+    #[serde(default)]
+    pub hd_auto_extract_recycle: bool,
     /// Only an installed hyperdrive may start, and only after the user opts in.
     pub hyperdrive_enabled: bool,
     /// Preferred drive letters by account name. Mounts only last for this session.
@@ -3316,6 +3322,8 @@ impl Default for Settings {
             hd_own_window: false,
             hd_torrent_notices: true,
             hd_downloads_in_tab: false,
+            hd_auto_extract: false,
+            hd_auto_extract_recycle: false,
             hyperdrive_enabled: false,
             hyperdrive_letters: Default::default(),
             sidebar_bin_in_list: false,

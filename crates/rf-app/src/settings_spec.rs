@@ -792,6 +792,8 @@ pub(crate) const PLACEMENT: &[Place] = {
     p("hd_own_window", Some(AddonHyperDownload), Top),
     p("hd_downloads_in_tab", Some(AddonHyperDownload), Top),
     p("hd_torrent_notices", Some(AddonHyperDownload), Top),
+    p("hd_auto_extract", Some(AddonHyperDownload), Top),
+    p("hd_auto_extract_recycle", Some(AddonHyperDownload), Top),
     p("hd_pinned_top", Some(AddonHyperDownload), Top),
     // 1.10 HyperTask
     p("dock_hypertask", Some(AddonHyperTask), Top),
@@ -1520,6 +1522,8 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("hd_own_window", "İndirilenler ayrı pencerede açılsın", Shown::Switch),
     ("hd_downloads_in_tab", "İndirilenler rustyfiles sekmesinde açılsın", Shown::Switch),
     ("hd_torrent_notices", "Torrent başlayınca ve bitince bildir", Shown::Switch),
+    ("hd_auto_extract", "Arşivleri otomatik çıkar", Shown::Switch),
+    ("hd_auto_extract_recycle", "Çıkardıktan sonra arşivi Geri Dönüşüm Kutusu'na taşı", Shown::Switch),
     ("hypertask_key", "Ctrl+Shift+Esc HyperTask'i açsın", Shown::Switch),
     ("hypersnip_snip", "Ekran alıntısını hypersnip alsın", Shown::Switch),
     ("hyperdrive_enabled", "hyperdrive hesaplarını göster", Shown::Switch),

@@ -207,6 +207,10 @@ pub struct DownloadsView {
     history_gen: u64,
     /// In a window of its own (no "open in window" button then).
     windowed: bool,
+    /// Download categories (name, colour, folder, rules), and the one the lists show alone.
+    cat_store: std::sync::Arc<crate::hd_categories::Store>,
+    cat_gen: u64,
+    active_category: Option<String>,
     focus: FocusHandle,
     _watch: Task<()>,
 }
@@ -214,6 +218,7 @@ pub struct DownloadsView {
 impl DownloadsView {
     pub fn new(windowed: bool, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        cx.background_executor().spawn(async move { crate::hd_categories::prune_missing_paths() }).detach();
         let watch = cx.spawn(async move |this, cx| {
             loop {
                 let Ok(rpc) = this.update(cx, |v, _| v.rpc.clone()) else { break };
@@ -237,10 +242,23 @@ impl DownloadsView {
                         v.live = live;
                         cx.notify();
                     }
-                    (v.history_gen != hd_history::generation()).then(hd_history::generation)
+                    let cats = (v.cat_gen != crate::hd_categories::generation()).then(crate::hd_categories::generation);
+                    ((v.history_gen != hd_history::generation()).then(hd_history::generation), cats)
                 });
+                let Ok((reload, cats)) = reload else { break };
+                if let Some(generation) = cats {
+                    let store = cx.background_executor().spawn(async move { crate::hd_categories::load_arc() }).await;
+                    let _ = this.update(cx, |v, cx| {
+                        if v.active_category.as_ref().is_some_and(|id| store.find(id).is_none()) {
+                            v.active_category = None;
+                        }
+                        v.cat_store = store;
+                        v.cat_gen = generation;
+                        cx.notify();
+                    });
+                }
                 match reload {
-                    Ok(Some(generation)) => {
+                    Some(generation) => {
                         let (list, (there, free)) = cx
                             .background_executor()
                             .spawn(async move {
@@ -260,13 +278,288 @@ impl DownloadsView {
                             cx.notify();
                         });
                     }
-                    Ok(None) => {}
-                    Err(_) => break,
+                    None => {}
                 }
                 cx.background_executor().timer(EVERY).await;
             }
         });
-        DownloadsView { rpc: None, live: None, speeds: VecDeque::new(), history: Vec::new(), there: Vec::new(), selected: None, free: None, history_gen: 0, windowed, focus, _watch: watch }
+        DownloadsView { rpc: None, live: None, speeds: VecDeque::new(), history: Vec::new(), there: Vec::new(), selected: None, free: None, history_gen: 0, windowed, cat_store: Default::default(), cat_gen: 0, active_category: None, focus, _watch: watch }
+    }
+
+    /// The category of a row: a download's own, or the one its file kept.
+    fn category_for_live(&self, d: &Live) -> Option<&crate::hd_categories::Category> {
+        self.cat_store.for_gid(&d.gid)
+    }
+
+    /// Whether the lists show a row of this category now.
+    fn shows(&self, cat: Option<&crate::hd_categories::Category>) -> bool {
+        self.active_category.as_deref().is_none_or(|id| cat.is_some_and(|c| c.id == id))
+    }
+
+    /// The "Category" part of a row's menu: a category, none, and the row's site as a rule of one. `set` tags what the row is.
+    fn category_items(&self, source: &str, tagged: bool, set: impl Fn(Option<String>) + Clone + Send + 'static) -> Vec<Item> {
+        if self.cat_store.categories.is_empty() {
+            return Vec::new();
+        }
+        let dot = |c: &crate::hd_categories::Category| MenuIcon::Dot(crate::hd_categories::color_hsla(c.color));
+        let mut own: Vec<Item> = Vec::new();
+        for c in &self.cat_store.categories {
+            let (id, set) = (c.id.clone(), set.clone());
+            own.push(Item::action(c.name.clone(), dot(c), move |_, cx| {
+                let (id, set) = (id.clone(), set.clone());
+                cx.background_executor().spawn(async move { set(Some(id)) }).detach();
+            }));
+        }
+        if tagged {
+            own.push(Item::Separator);
+            own.push(Item::action(t!("Kategoriyi kaldır"), MenuIcon::Lucide(L::X), move |_, cx| {
+                let set = set.clone();
+                cx.background_executor().spawn(async move { set(None) }).detach();
+            }));
+        }
+        let mut items = vec![Item::sub(t!("Kategori"), MenuIcon::Lucide(L::Tag), own)];
+        if let Some(domain) = crate::hd_categories::extract_site_domain(source) {
+            let mut sites: Vec<Item> = Vec::new();
+            for c in &self.cat_store.categories {
+                let (id, site) = (c.id.clone(), domain.clone());
+                sites.push(Item::action(c.name.clone(), dot(c), move |_, cx| {
+                    let (id, site) = (id.clone(), site.clone());
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::hd_categories::add_url_rule(&id, &site);
+                        })
+                        .detach();
+                }));
+            }
+            items.push(Item::sub(t!("Siteyi kategoriye ekle ({domain})").replace("{domain}", &domain), MenuIcon::Lucide(L::Globe), sites));
+        }
+        items
+    }
+
+    fn live_context_menu(&mut self, d: &Live, window: &mut Window, cx: &mut Context<Self>) {
+        let gid = d.gid.clone();
+        let items = self.category_items("", self.category_for_live(d).is_some(), move |id| crate::hd_categories::assign_gid(&gid, id.as_deref()));
+        if !items.is_empty() {
+            fluent_menu::show(Menu { quick: Vec::new(), items }, window.mouse_position(), window, cx);
+        }
+    }
+
+    /// Double click: the selected finished download goes into the category; with nothing selected a new link is added to it.
+    fn double_click_category(&mut self, cat: crate::hd_categories::Category, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.selected.clone() {
+            cx.background_executor().spawn(async move { crate::hd_categories::assign_path(&path, Some(&cat.id)) }).detach();
+            return;
+        }
+        let dir = cat.folder.clone().or_else(|| crate::hyperdownload::download_folder(cx.global::<crate::settings::Settings>())).unwrap_or_default();
+        crate::hyperdownload::ask_link_for_category(dir, Some(cat.id), window, cx);
+    }
+
+    fn show_category_menu(&mut self, cat: crate::hd_categories::Category, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::fluent_menu::{Item, Menu, MenuIcon};
+        let icon = |l: L| MenuIcon::Lucide(l);
+        let me = cx.entity().downgrade();
+        let mut items = Vec::new();
+        {
+            let (m, c) = (me.clone(), cat.clone());
+            items.push(Item::action(t!("Kategoriyi düzenle"), icon(L::Pencil), move |window, cx| {
+                let _ = m.update(cx, |v, cx| v.open_category_dialog(Some(c.clone()), window, cx));
+            }));
+        }
+        {
+            let (m, c) = (me.clone(), cat.clone());
+            items.push(Item::action(t!("Kaydetme klasörünü seç…"), icon(L::FolderOpen), move |_, cx| {
+                let _ = m.update(cx, |v, cx| v.pick_category_folder(c.clone(), cx));
+            }));
+        }
+        if let Some(ref f) = cat.folder {
+            let folder = f.clone();
+            items.push(Item::action(t!("Kaydetme klasörünü aç"), icon(L::ExternalLink), move |_, _| {
+                let _ = rf_win::shell::open(&folder);
+            }));
+        }
+        items.push(Item::Separator);
+        {
+            let (m, id) = (me, cat.id.clone());
+            items.push(Item::action(t!("Kategoriyi sil"), icon(L::Trash), move |_, cx| {
+                let _ = m.update(cx, |v, cx| {
+                    if v.active_category.as_deref() == Some(id.as_str()) {
+                        v.active_category = None;
+                    }
+                    let id_bg = id.clone();
+                    cx.background_executor().spawn(async move { crate::hd_categories::remove(&id_bg) }).detach();
+                    cx.notify();
+                });
+            }));
+        }
+        crate::fluent_menu::show(Menu { quick: Vec::new(), items }, pos, window, cx);
+    }
+
+    fn pick_category_folder(&mut self, cat: crate::hd_categories::Category, cx: &mut Context<Self>) {
+        let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+        rf_win::sta::run(move |owner| {
+            let _ = tx.send(rf_win::dialogs::pick(owner, t!("Kaydetme klasörünü seç…"), rf_win::dialogs::Pick::Folder));
+        });
+        cx.spawn(async move |_, cx| {
+            if let Ok(Some(folder)) = rx.await {
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::hd_categories::update(
+                            &cat.id,
+                            cat.name,
+                            cat.color,
+                            Some(folder),
+                            cat.extensions,
+                            cat.urls,
+                            cat.keywords,
+                            cat.subfolder_mode,
+                            cat.auto_save,
+                            cat.auto_extract,
+                        );
+                    })
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn open_category_dialog(&mut self, editing: Option<crate::hd_categories::Category>, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::prompt::{Body, Button, Kind};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let title = if editing.is_some() { t!("Kategoriyi düzenle") } else { t!("Yeni kategori") };
+        let edit_id = editing.as_ref().map(|c| c.id.clone());
+        let form: Rc<RefCell<Option<WeakEntity<CategoryForm>>>> = Rc::default();
+        let made = form.clone();
+        let body: crate::prompt::MakeBody = Box::new(move |submit, window, cx| {
+            let view = cx.new(|cx| CategoryForm::new(editing, submit, window, cx));
+            *made.borrow_mut() = Some(view.downgrade());
+            let (keys, enter) = (view.clone(), view.clone());
+            Body {
+                view: view.into(),
+                has_keys: Rc::new(move |window: &Window, cx: &App| keys.read(cx).has_keys(window, cx)),
+                enter: Rc::new(move |first: bool, window: &mut Window, cx: &mut App| enter.update(cx, |f, cx| f.enter(first, window, cx))),
+            }
+        });
+        let apply = Button::new(t!("Uygula"), Kind::Primary, move |_, _, cx| {
+            let Some(view) = form.borrow().as_ref().and_then(WeakEntity::upgrade) else { return Ok(()) };
+            let Some((name, color, folder, extensions, urls, keywords, subfolder_mode, auto_save, auto_extract)) = view.update(cx, |f, cx| f.values(cx)) else {
+                return Err(String::new());
+            };
+            let id = edit_id.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    match id {
+                        Some(id) => crate::hd_categories::update(&id, name, color, folder, extensions, urls, keywords, subfolder_mode, auto_save, auto_extract),
+                        None => {
+                            crate::hd_categories::add(name, color, folder, extensions, urls, keywords, subfolder_mode, auto_save, auto_extract);
+                        }
+                    }
+                })
+                .detach();
+            Ok(())
+        });
+        crate::prompt::show_form(title, None, body, vec![apply, Button::cancel()], window, cx);
+    }
+
+    fn render_category_bar(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.entity().downgrade();
+        let hover = p.hover;
+        let all_on = self.active_category.is_none();
+        let m_all = me.clone();
+        let mut bar = h_flex()
+            .px_5()
+            .py_1p5()
+            .gap_1p5()
+            .items_center()
+            .flex_wrap()
+            .child(
+                div()
+                    .id("dl-cat-all")
+                    .h(px(24.))
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if all_on { p.accent.opacity(0.65) } else { p.divider })
+                    .bg(if all_on { p.accent.opacity(0.14) } else { gpui::transparent_black() })
+                    .text_xs()
+                    .text_color(if all_on { p.accent } else { p.text_secondary })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(t!("Tümü"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        let _ = m_all.update(cx, |v, cx| {
+                            v.active_category = None;
+                            cx.notify();
+                        });
+                    }),
+            );
+        for cat in &self.cat_store.categories {
+            let active = self.active_category.as_deref() == Some(cat.id.as_str());
+            let c_hsla = crate::hd_categories::color_hsla(cat.color);
+            let (m_click, m_ctx) = (me.clone(), me.clone());
+            let (cat_click, cat_ctx) = (cat.clone(), cat.clone());
+            let key = hash_of(&cat.id);
+            bar = bar.child(
+                h_flex()
+                    .id(("dl-cat", key))
+                    .h(px(24.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if active { c_hsla.opacity(0.8) } else { c_hsla.opacity(0.32) })
+                    .bg(if active { c_hsla.opacity(0.22) } else { c_hsla.opacity(0.07) })
+                    .text_xs()
+                    .text_color(if active { c_hsla } else { p.text_secondary })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(c_hsla.opacity(0.18)))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Çift tıkla: bu kategoriye kaydet veya yeni bağlantı indir"), cx))
+                    .child(div().size(px(8.)).rounded_full().bg(c_hsla).flex_shrink_0())
+                    .child(cat.name.clone())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            let _ = m_click.update(cx, |v, cx| v.double_click_category(cat_click.clone(), window, cx));
+                        } else {
+                            let id = cat_click.id.clone();
+                            let _ = m_click.update(cx, |v, cx| {
+                                v.active_category = if v.active_category.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let _ = m_ctx.update(cx, |v, cx| v.show_category_menu(cat_ctx.clone(), ev.position, window, cx));
+                    }),
+            );
+        }
+        let m_add = me;
+        bar = bar.child(
+            div()
+                .id("dl-cat-add")
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(p.divider)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni kategori"), cx))
+                .child(Icon::new(L::Plus).size(px(13.)).text_color(p.text_secondary))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    let _ = m_add.update(cx, |v, cx| v.open_category_dialog(None, window, cx));
+                }),
+        );
+        bar.into_any_element()
     }
 
     /// Selects a finished download row and moves keyboard focus to this view so Delete works right away.
@@ -356,6 +649,13 @@ impl DownloadsView {
                 let (from, file) = (window.window_handle(), show.clone());
                 cx.defer(move |cx| crate::workspace::show_in_folder_from(from, &file, cx));
             }));
+            items.push(Item::Separator);
+        }
+        let (source, tagged) = (self.history.iter().find(|e| e.path == path).map(|e| e.source.clone()).unwrap_or_default(), self.cat_store.for_path(&path).is_some());
+        let filed = path.clone();
+        let own = self.category_items(&source, tagged, move |id| crate::hd_categories::assign_path(&filed, id.as_deref()));
+        if !own.is_empty() {
+            items.extend(own);
             items.push(Item::Separator);
         }
         let forget = path.clone();
@@ -547,8 +847,8 @@ impl Render for DownloadsView {
             let line = if self.live.is_none() { t!("hyperdownload şu an çalışmıyor: bir indirme başlayınca kendiliğinden açılır.") } else { t!("Şu an inen bir şey yok. Bir bağlantıyı herhangi bir klasöre yapıştırın ya da buradan ekleyin.") };
             list = list.child(div().px_2().py_3().text_sm().text_color(p.text_secondary).child(line));
         }
-        for d in &live {
-            list = list.child(live_row(d, &p, me.clone()));
+        for d in live.iter().filter(|d| self.shows(self.category_for_live(d))) {
+            list = list.child(live_row(d, self.category_for_live(d), &p, me.clone()));
         }
 
         // --- what was downloaded
@@ -572,16 +872,20 @@ impl Render for DownloadsView {
         });
         list = list.child(div().h(px(1.)).mx_2().mt_3().bg(p.divider));
         list = list.child(section_title(t!("Bitenler"), summary, Some((free, clear)), &p));
-        for d in &seeding {
-            list = list.child(seeding_row(d, &p, me.clone()));
+        for d in seeding.iter().filter(|d| self.shows(self.category_for_live(d))) {
+            list = list.child(seeding_row(d, self.category_for_live(d), &p, me.clone()));
         }
         if nothing_finished {
             list = list.child(div().px_2().py_3().text_sm().text_color(p.text_secondary).child(t!("Biten indirmeler burada, kapladıkları yerle birlikte listelenir.")));
         }
         for (i, e) in self.history.iter().enumerate() {
+            let cat = self.cat_store.for_path(&e.path);
+            if !self.shows(cat) {
+                continue;
+            }
             let there = self.there.get(i).copied().unwrap_or(true);
             let selected = self.selected.as_ref() == Some(&e.path);
-            list = list.child(done_row(i, e, there, selected, &p, me.clone()));
+            list = list.child(done_row(i, e, there, selected, cat, &p, me.clone()));
         }
 
         v_flex()
@@ -596,6 +900,8 @@ impl Render for DownloadsView {
             .size_full()
             .text_color(p.text)
             .child(self.render_header_el(&p, cx))
+            .child(div().h(px(1.)).bg(p.divider))
+            .child(self.render_category_bar(&p, cx))
             .child(div().h(px(1.)).bg(p.divider))
             .child(list)
     }
@@ -632,6 +938,412 @@ impl DownloadsView {
     }
 }
 
+struct CategoryForm {
+    name: Entity<rf_ui::input::InputState>,
+    folder: Entity<rf_ui::input::InputState>,
+    extensions: Entity<rf_ui::input::InputState>,
+    urls: Entity<rf_ui::input::InputState>,
+    keywords: Entity<rf_ui::input::InputState>,
+    subfolder_mode: String,
+    auto_save: bool,
+    auto_extract: Option<bool>,
+    color_ix: usize,
+    name_error: Option<SharedString>,
+    _subs: Vec<Subscription>,
+}
+
+impl CategoryForm {
+    fn new(
+        editing: Option<crate::hd_categories::Category>,
+        submit: std::rc::Rc<dyn Fn(&mut Window, &mut App)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        use rf_ui::input::{InputEvent, InputState};
+
+        let init_name = editing.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+        let init_folder = editing.as_ref().and_then(|c| c.folder.as_ref()).map(|f| f.display().to_string()).unwrap_or_default();
+        let init_exts = editing.as_ref().map(|c| c.extensions.join(", ")).unwrap_or_default();
+        let init_urls = editing.as_ref().map(|c| c.urls.join(", ")).unwrap_or_default();
+        let init_keywords = editing.as_ref().map(|c| c.keywords.join(", ")).unwrap_or_default();
+        let subfolder_mode = match editing.as_ref().map(|c| c.subfolder_mode.as_str()) {
+            Some("always") => "always".to_string(),
+            Some("flat") => "flat".to_string(),
+            _ => "auto".to_string(),
+        };
+        let auto_save = editing.as_ref().is_some_and(|c| c.auto_save);
+        let auto_extract = editing.as_ref().and_then(|c| c.auto_extract);
+        let color_ix = editing
+            .as_ref()
+            .and_then(|c| crate::hd_categories::COLORS.iter().position(|&col| col == c.color))
+            .unwrap_or(0);
+        let name = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t!("Kategori adı"));
+            s.set_value(init_name, window, cx);
+            s
+        });
+        let folder = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t!("Klasör seçilmedi (varsayılan)"));
+            s.set_value(init_folder, window, cx);
+            s
+        });
+        let extensions = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t!("ör. mkv, mp4, avi"));
+            s.set_value(init_exts, window, cx);
+            s
+        });
+        let urls = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t!("ör. example.com, github.com"));
+            s.set_value(init_urls, window, cx);
+            s
+        });
+        let keywords = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(t!("ör. 1080p, Repack, OST"));
+            s.set_value(init_keywords, window, cx);
+            s
+        });
+        let s1 = submit.clone();
+        let s2 = submit.clone();
+        let s3 = submit.clone();
+        let s4 = submit.clone();
+        let sub_name = cx.subscribe_in(&name, window, move |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { .. } => s1(window, cx),
+            InputEvent::Change if this.name_error.take().is_some() => cx.notify(),
+            _ => {}
+        });
+        let sub_folder = cx.subscribe_in(&folder, window, move |_: &mut Self, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                s2(window, cx);
+            }
+        });
+        let sub_exts = cx.subscribe_in(&extensions, window, move |_: &mut Self, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                s3(window, cx);
+            }
+        });
+        let sub_urls = cx.subscribe_in(&urls, window, move |_: &mut Self, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                s4(window, cx);
+            }
+        });
+        let sub_keywords = cx.subscribe_in(&keywords, window, move |_: &mut Self, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                submit(window, cx);
+            }
+        });
+        Self { name, folder, extensions, urls, keywords, subfolder_mode, auto_save, auto_extract, color_ix, name_error: None, _subs: vec![sub_name, sub_folder, sub_exts, sub_urls, sub_keywords] }
+    }
+
+    fn has_keys(&self, window: &Window, cx: &App) -> bool {
+        self.name.read(cx).focus_handle(cx).is_focused(window)
+            || self.folder.read(cx).focus_handle(cx).is_focused(window)
+            || self.extensions.read(cx).focus_handle(cx).is_focused(window)
+            || self.urls.read(cx).focus_handle(cx).is_focused(window)
+            || self.keywords.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn enter(&mut self, first: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if first {
+            self.name.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.keywords.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn values(&mut self, cx: &mut Context<Self>) -> Option<(String, u32, Option<PathBuf>, Vec<String>, Vec<String>, Vec<String>, String, bool, Option<bool>)> {
+        let name = self.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.name_error = Some(t!("Bir ad girin").into());
+            cx.notify();
+            return None;
+        }
+        let color = *crate::hd_categories::COLORS.get(self.color_ix).unwrap_or(&crate::hd_categories::COLORS[0]);
+        let folder_str = self.folder.read(cx).value().trim().to_string();
+        let folder = (!folder_str.is_empty()).then(|| PathBuf::from(folder_str));
+        let extensions = crate::hd_categories::parse_extensions(self.extensions.read(cx).value().as_ref());
+        let urls = crate::hd_categories::parse_urls(self.urls.read(cx).value().as_ref());
+        let keywords = crate::hd_categories::parse_keywords(self.keywords.read(cx).value().as_ref());
+        let subfolder_mode = self.subfolder_mode.clone();
+        Some((name, color, folder, extensions, urls, keywords, subfolder_mode, self.auto_save, self.auto_extract))
+    }
+}
+
+impl Render for CategoryForm {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = Palette::for_window(window);
+        let color_names = [t!("Mavi"), t!("Mor"), t!("Kırmızı"), t!("Yeşil"), t!("Turuncu"), t!("Sarı"), t!("Camgöbeği"), t!("Gri")];
+        let mut color_row = h_flex().gap_1p5().flex_wrap();
+        for (i, &col) in crate::hd_categories::COLORS.iter().enumerate() {
+            let on = self.color_ix == i;
+            let c_hsla = crate::hd_categories::color_hsla(col);
+            let label = *color_names.get(i).unwrap_or(&t!("Gri"));
+            color_row = color_row.child(
+                h_flex()
+                    .id(("cat-dlg-col", i))
+                    .h(px(26.))
+                    .px_2p5()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if on { c_hsla.opacity(0.8) } else { p.border })
+                    .bg(if on { c_hsla.opacity(0.22) } else { p.content_bg })
+                    .text_xs()
+                    .text_color(if on { c_hsla } else { p.text_secondary })
+                    .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(c_hsla.opacity(0.18)))
+                    .child(div().size(px(8.)).rounded_full().bg(c_hsla).flex_shrink_0())
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.color_ix = i;
+                        cx.notify();
+                    })),
+            );
+        }
+        let has_folder = !self.folder.read(cx).value().trim().is_empty();
+        let hover = p.dialog_button_hover();
+        let pressed = p.dialog_button_pressed();
+        v_flex()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Kategori adı")))
+                    .child(crate::prompt::text_box(&self.name, false, None, if self.name_error.is_some() { p.danger } else { p.accent }, &p))
+                    .children(self.name_error.clone().map(|e| div().text_xs().text_color(p.danger).child(e))),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Renk")))
+                    .child(color_row),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Kaydetme klasörü")))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().flex_1().min_w_0().child(crate::prompt::text_box(&self.folder, false, None, p.border, &p)))
+                            .when(has_folder, |d| {
+                                d.child(
+                                    div()
+                                        .id("cat-dlg-clear-dir")
+                                        .size(px(34.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme::RADIUS_SM)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .bg(p.hover)
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .active(move |s| s.bg(pressed))
+                                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Temizle"), cx))
+                                        .child(Icon::new(L::X).size(px(14.)).text_color(p.text_secondary))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.folder.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .child(
+                                h_flex()
+                                    .id("cat-dlg-browse")
+                                    .h(px(34.))
+                                    .px_2p5()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .rounded(theme::RADIUS_SM)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .bg(p.hover)
+                                    .text_sm()
+                                    .text_color(p.text)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hover))
+                                    .active(move |s| s.bg(pressed))
+                                    .child(Icon::new(L::FolderOpen).size(px(14.)).text_color(p.text_secondary))
+                                    .child(t!("Gözat"))
+                                    .on_click(cx.listener(|_, _, window, cx| {
+                                        let weak = cx.entity().downgrade();
+                                        let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+                                        rf_win::sta::run(move |owner| {
+                                            let _ = tx.send(rf_win::dialogs::pick(owner, t!("Kaydetme klasörünü seç…"), rf_win::dialogs::Pick::Folder));
+                                        });
+                                        window
+                                            .spawn(cx, async move |cx| {
+                                                if let Ok(Some(picked)) = rx.await {
+                                                    let _ = cx.update(|window, cx| {
+                                                        let _ = weak.update(cx, |f, cx| {
+                                                            f.folder.update(cx, |s, cx| s.set_value(picked.display().to_string(), window, cx));
+                                                            cx.notify();
+                                                        });
+                                                    });
+                                                }
+                                            })
+                                            .detach();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Dosya uzantıları (isteğe bağlı)")))
+                    .child(crate::prompt::text_box(&self.extensions, false, None, p.border, &p)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("URL / siteler (isteğe bağlı)")))
+                    .child(crate::prompt::text_box(&self.urls, false, None, p.border, &p)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Anahtar kelimeler (isteğe bağlı)")))
+                    .child(crate::prompt::text_box(&self.keywords, false, None, p.border, &p)),
+            )
+            .child({
+                let hover_pill = p.hover;
+                let mut row = h_flex().gap_1p5().flex_wrap();
+                for (ix, (val, label)) in [
+                    ("auto", t!("Otomatik")),
+                    ("always", t!("Her zaman")),
+                    ("flat", t!("Düz kaydet")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let on = self.subfolder_mode == val;
+                    let set_val = val.to_string();
+                    row = row.child(
+                        div()
+                            .id(("cat-sub-mode", ix))
+                            .h(px(26.))
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .rounded(theme::RADIUS_SM)
+                            .border_1()
+                            .border_color(if on { p.accent.opacity(0.75) } else { p.border })
+                            .bg(if on { p.accent.opacity(0.16) } else { p.content_bg })
+                            .text_xs()
+                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if on { p.accent } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_pill))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.subfolder_mode = set_val.clone();
+                                cx.notify();
+                            })),
+                    );
+                }
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Çok dosyalı torrent alt klasörü")))
+                    .child(row)
+            })
+            .child({
+                let auto_save = self.auto_save;
+                let hover_pill = p.hover;
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .id("cat-auto-save")
+                            .h(px(26.))
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded(theme::RADIUS_SM)
+                            .border_1()
+                            .border_color(if auto_save { p.accent.opacity(0.75) } else { p.border })
+                            .bg(if auto_save { p.accent.opacity(0.16) } else { p.content_bg })
+                            .text_xs()
+                            .text_color(if auto_save { p.accent } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_pill))
+                            .child(Icon::new(if auto_save { L::Check } else { L::Square }).size(px(12.)))
+                            .child(t!("Sormadan otomatik kaydet"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.auto_save = !this.auto_save;
+                                cx.notify();
+                            })),
+                    )
+            })
+            .child({
+                let hover_pill = p.hover;
+                let mut row = h_flex().gap_1p5().flex_wrap();
+                for (ix, (val, label)) in [
+                    (None, t!("Devral")),
+                    (Some(true), t!("Her zaman")),
+                    (Some(false), t!("Asla")),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let on = self.auto_extract == val;
+                    row = row.child(
+                        div()
+                            .id(("cat-auto-extract", ix))
+                            .h(px(26.))
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .rounded(theme::RADIUS_SM)
+                            .border_1()
+                            .border_color(if on { p.accent.opacity(0.75) } else { p.border })
+                            .bg(if on { p.accent.opacity(0.16) } else { p.content_bg })
+                            .text_xs()
+                            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                            .text_color(if on { p.accent } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_pill))
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.auto_extract = val;
+                                cx.notify();
+                            })),
+                    );
+                }
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(t!("Arşivleri otomatik çıkar")))
+                    .child(row)
+            })
+    }
+}
+
+fn category_badge(cat: &crate::hd_categories::Category) -> AnyElement {
+    let c = crate::hd_categories::color_hsla(cat.color);
+    h_flex()
+        .flex_shrink_0()
+        .px_1p5()
+        .py_0p5()
+        .gap_1()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .border_color(c.opacity(0.45))
+        .bg(c.opacity(0.14))
+        .text_xs()
+        .text_color(c)
+        .child(div().size(px(6.)).rounded_full().bg(c).flex_shrink_0())
+        .child(cat.name.clone())
+        .into_any_element()
+}
+
 /// A section's title line: its name, a count or summary beside it, and at the right what it offers.
 fn section_title(name: &'static str, beside: Option<String>, right: Option<(Option<String>, Option<AnyElement>)>, p: &Palette) -> AnyElement {
     let (note, action) = right.unwrap_or((None, None));
@@ -654,7 +1366,7 @@ fn col(w: f32, text: impl Into<SharedString>, color: Hsla) -> Div {
     div().w(px(w)).flex_shrink_0().text_right().text_xs().text_color(color).whitespace_nowrap().child(text.into())
 }
 
-fn live_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
     let paused = d.status == "paused";
     let failed = d.status == "error";
     let sizes = if d.searching {
@@ -700,7 +1412,7 @@ fn live_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement 
             let _ = me.update(cx, |v, cx| v.watch(gid.clone(), file, name.clone(), cx));
         })
     });
-    let (g1, g2, m1, m2) = (d.gid.clone(), d.gid.clone(), me.clone(), me);
+    let (g1, g2, m1, m2, m_menu, d_menu) = (d.gid.clone(), d.gid.clone(), me.clone(), me.clone(), me, d.clone());
     let toggle = icon_button(("dl-toggle", hash_of(&d.gid)), if paused || failed { L::Play } else { L::Pause }, if paused || failed { t!("Sürdür") } else { t!("Duraklat") }, p).on_click(move |_, _, cx| {
         let method = if paused || failed { "aria2.unpause" } else { "aria2.pause" };
         let _ = m1.update(cx, |v, cx| v.command(method, g1.clone(), cx));
@@ -715,6 +1427,9 @@ fn live_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement 
         .items_center()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.hover))
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            let _ = m_menu.update(cx, |v, cx| v.live_context_menu(&d_menu, window, cx));
+        })
         .child(div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.)).bg(p.card_bg).child(Icon::new(if d.torrent { L::Magnet } else { L::FileDown }).size(icon::MD).text_color(p.text_secondary)))
         .child(
             v_flex()
@@ -726,6 +1441,7 @@ fn live_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement 
                         .gap_3()
                         .items_center()
                         .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(d.name.clone()))
+                        .children(cat.map(category_badge))
                         .child(col(150., sizes, p.text_secondary))
                         .child(col(90., speed, if paused { p.text_tertiary } else { p.text }))
                         .child(col(70., eta, p.text_secondary)),
@@ -745,8 +1461,8 @@ fn seeding_caption(d: &Live) -> String {
 }
 
 /// A finished torrent that goes on sharing, in the Finished list: a full bar, what it gives back, and a button to stop sharing.
-fn seeding_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
-    let gid = d.gid.clone();
+fn seeding_row(d: &Live, cat: Option<&crate::hd_categories::Category>, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+    let (gid, m_menu, d_menu) = (d.gid.clone(), me.clone(), d.clone());
     let stop = icon_button(("dl-seed-stop", hash_of(&d.gid)), L::X, t!("Paylaşımı durdur"), p).on_click(move |_, _, cx| {
         let _ = me.update(cx, |v, cx| v.command("aria2.remove", gid.clone(), cx));
     });
@@ -757,6 +1473,9 @@ fn seeding_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyEleme
         .items_center()
         .rounded(theme::RADIUS_SM)
         .hover(|s| s.bg(p.hover))
+        .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+            let _ = m_menu.update(cx, |v, cx| v.live_context_menu(&d_menu, window, cx));
+        })
         .child(div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.)).bg(p.card_bg).child(Icon::new(L::FolderDown).size(icon::MD).text_color(ember())))
         .child(
             v_flex()
@@ -768,6 +1487,7 @@ fn seeding_row(d: &Live, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyEleme
                         .gap_3()
                         .items_center()
                         .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(FontWeight::MEDIUM).child(d.name.clone()))
+                        .children(cat.map(category_badge))
                         .child(col(90., format::size(d.total), p.text_secondary))
                         .child(col(90., t!("Seed ediliyor"), ember())),
                 )
@@ -832,7 +1552,7 @@ fn remove_entry(history: &mut Vec<Entry>, there: &mut Vec<bool>, selected: &mut 
     }
 }
 
-fn done_row(i: usize, e: &Entry, there: bool, selected: bool, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+fn done_row(i: usize, e: &Entry, there: bool, selected: bool, cat: Option<&crate::hd_categories::Category>, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
     let (select, open, show, forget, menu_path) = (e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone(), e.path.clone());
     let (me_click, me_menu, me_forget) = (me.clone(), me.clone(), me);
     let when = format::datetime(e.finished_ms);
@@ -873,6 +1593,7 @@ fn done_row(i: usize, e: &Entry, there: bool, selected: bool, p: &Palette, me: W
                 })
                 .child(e.name.clone()),
         )
+        .children(cat.map(category_badge))
         .when(!there, |d| d.child(col(80., t!("Silinmiş"), p.text_tertiary)))
         .child(col(90., format::size(e.size), p.text_secondary))
         .child(col(130., when, p.text_tertiary))

@@ -1428,6 +1428,26 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                     crate::settings_view::switch("hd-in-tab", p, in_tab, move |_, cx| crate::settings::update(cx, |s| s.hd_downloads_in_tab = !in_tab)),
                 ));
             }
+            let auto_extract = cx.global::<crate::settings::Settings>().hd_auto_extract;
+            out.push(card(
+                p,
+                L::FileArchive,
+                t!("Arşivleri otomatik çıkar"),
+                Some(t!("Tamamlanan zip, 7z, rar ve tar arşivlerini otomatik olarak çıkarır")),
+                crate::settings_view::switch("hd-auto-extract", p, auto_extract, move |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_auto_extract = !s.hd_auto_extract);
+                }),
+            ));
+            let auto_extract_recycle = cx.global::<crate::settings::Settings>().hd_auto_extract_recycle;
+            out.push(card(
+                p,
+                L::Trash,
+                t!("Çıkardıktan sonra arşivi Geri Dönüşüm Kutusu'na taşı"),
+                Some(t!("Yalnızca doğrudan indirmeler için geçerlidir; seed edilen torrent dosyalarına asla dokunmaz")),
+                crate::settings_view::switch("hd-auto-extract-recycle", p, auto_extract_recycle, move |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_auto_extract_recycle = !s.hd_auto_extract_recycle);
+                }),
+            ));
             let notices = cx.global::<crate::settings::Settings>().hd_torrent_notices;
             out.push(card(
                 p,
