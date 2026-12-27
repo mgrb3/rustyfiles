@@ -526,9 +526,6 @@ pub fn rotate_rgba(rgba: &[u8], w: u32, h: u32, degrees: u32) -> (u32, u32, Vec<
     }
 }
 
-/// The help the CLI prints for the video words.
-pub const CLI_WORDS: &str = "mp4|hevc|av1|m4a|mp3|wav";
-
 #[cfg(test)]
 mod tests {
     use super::*;
