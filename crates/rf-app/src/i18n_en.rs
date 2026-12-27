@@ -4639,6 +4639,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Şuraya taşı…", "Move to…"),
     ("Paylaşımı sürdür", "Resume seeding"),
     ("Çift tıkla: bu kategoriye kaydet veya yeni bağlantı indir", "Double-click: save selected here or download a new link into this category"),
+    ("İndirme başladığında rustyfiles'ı öne getir", "Bring rustyfiles to front when a download starts"),
+    ("Kapalıyken indirmeler arka planda başlar ve dosya gezgini penceresini öne çıkarmaz", "When off, downloads start in the background without pulling File Explorer over your current window"),
     ("Sağ tık menüsünde \"Bağlantıdan indir…\" göster", "Show \"Download from a link…\" in the folder menu"),
     ("Klasör arka planına sağ tıklayınca bağlantı indirme seçeneğini gösterir", "Adds a \"Download from a link…\" item to the folder background right-click menu"),
     ("Aktif indirme durdurulsun mu?", "Stop active download?"),

@@ -1880,6 +1880,16 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                     crate::settings_view::switch("hd-in-tab", p, in_tab, move |_, cx| crate::settings::update(cx, |s| s.hd_downloads_in_tab = !in_tab)),
                 ));
             }
+            let bring_front = cx.global::<crate::settings::Settings>().hd_bring_to_front;
+            out.push(card(
+                p,
+                L::ExternalLink,
+                t!("İndirme başladığında rustyfiles'ı öne getir"),
+                Some(t!("Kapalıyken indirmeler arka planda başlar ve dosya gezgini penceresini öne çıkarmaz")),
+                crate::settings_view::switch("hd-bring-to-front", p, bring_front, move |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_bring_to_front = !s.hd_bring_to_front);
+                }),
+            ));
             let existing = cx.global::<crate::settings::Settings>().hd_existing_file.clone();
             out.push(card(
                 p,

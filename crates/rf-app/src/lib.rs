@@ -959,7 +959,7 @@ mod main_window_min_size_tests {
 /// cut a copy in half). A window opened meanwhile (second launch) cancels the quit.
 pub(crate) fn quit_when_idle(cx: &mut App) {
     // (an app or file the quick search is still starting counts as running work)
-    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching();
+    let running = |cx: &App| cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching() + hyperdownload::starting();
     if running(cx) == 0 {
         save_and_quit(cx);
         return;
@@ -967,7 +967,11 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
         let done = cx.update(|cx| {
-            if workspace::any_main_window(cx) {
+            if workspace::any_main_window(cx)
+                || downloads_view::window_open(cx)
+                || torrent_choice::window_open(cx)
+                || hyperdownload::standalone_window_open()
+            {
                 return Some(false);
             }
             (running(cx) == 0).then_some(true)

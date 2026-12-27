@@ -287,8 +287,8 @@ fn ensure_main_window_in_front(cx: &mut gpui::App) {
 }
 
 /// Whether rustyfiles comes to the front when a download starts.
-pub(crate) fn brings_to_front(_: &gpui::App) -> bool {
-    true
+pub(crate) fn brings_to_front(cx: &gpui::App) -> bool {
+    cx.global::<crate::settings::Settings>().hd_bring_to_front
 }
 
 /// Shared activation/reveal helper for standalone HyperDownload popup windows.
@@ -535,6 +535,30 @@ fn release_asking(gid: &str) {
     if !gid.is_empty() {
         ASKING_GIDS.lock().unwrap_or_else(|e| e.into_inner()).remove(gid);
     }
+}
+
+/// Downloads between their question's answer and their card on the Status Center.
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Starting;
+
+impl Starting {
+    fn new() -> Self {
+        STARTING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How many downloads are asked about or about to start. A rustyfiles started only for a browser's download ends with its last
+/// window: without these it ended in the moment between the closed question and the card, and nobody wrote the finished file down.
+pub(crate) fn starting() -> usize {
+    STARTING.load(std::sync::atomic::Ordering::Acquire) + ASKING_GIDS.lock().unwrap_or_else(|e| e.into_inner()).len()
 }
 
 /// RAII guard so `ASKING_GIDS` can never leak if a prompt fails, a window closes, or Recycle Bin restore errors out.
@@ -3866,7 +3890,9 @@ fn check_existing_file_then(
     cx: &mut gpui::App,
 ) {
     let (dir, filename) = (dir.to_path_buf(), filename.to_string());
+    let starting = Starting::new();
     cx.spawn(async move |cx| {
+        let _starting = starting;
         let look = (dir, filename.clone());
         let (existing, going) = cx
             .background_executor()
@@ -4134,7 +4160,9 @@ fn start_download_with_replace(
 ) {
     if let Some(rp) = rp {
         let d_bg = d.clone();
+        let starting = Starting::new();
         cx.spawn(async move |cx| {
+            let _starting = starting;
             cx.background_executor()
                 .spawn(async move { recycle_replaced(Some(rp), &d_bg, &lbl) })
                 .await;
@@ -4166,7 +4194,9 @@ fn check_recycle_bin_then_download(
     }
     let check_dir = dir.clone();
     let source_for_name = source.clone();
+    let starting = Starting::new();
     cx.spawn(async move |cx| {
+        let _starting = starting;
         let hit = cx
             .background_executor()
             .spawn(async move {
@@ -4202,7 +4232,9 @@ fn check_recycle_bin_then_download(
                 move |cx| {
                     if is_part {
                         let (part, source, hash, category, dir) = (part.clone(), s_restore.clone(), h_restore.clone(), c_restore.clone(), d_restore.clone());
+                        let starting = Starting::new();
                         cx.spawn(async move |cx| {
+                            let _starting = starting;
                             let (link, to) = (source.clone(), dir.clone());
                             // added waiting, so that it takes the file over before anything of its own is written
                             let gid = cx
@@ -4419,7 +4451,9 @@ pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
 /// Starts a torrent of one file. The old file goes to the Recycle Bin first when it is to be replaced; else, when a file of that name
 /// is there, the torrent gets a folder of its own beside it: a torrent cannot rename its file, and would write into the old one.
 fn start_one_file_torrent(file: PathBuf, category: Option<String>, dir: PathBuf, name: String, replace: Option<PathBuf>, skip_ask: bool, cx: &mut gpui::App) {
+    let starting = Starting::new();
     cx.spawn(async move |cx| {
+        let _starting = starting;
         let dir = cx
             .background_executor()
             .spawn(async move {
@@ -4587,7 +4621,9 @@ fn download_torrent_with_ref(file: PathBuf, dir: PathBuf, source_page: Option<St
                     let init_cat = url_cat.as_ref().map(|c| c.id.clone());
                     let init_dir = url_cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
                     crate::torrent_choice::open_window(name, files, suggested, init_cat, url_reason, init_dir, tx, cx);
+                    let starting = Starting::new();
                     cx.spawn(async move |cx| {
+                        let _starting = starting;
                         let answer = orx.await.ok().flatten();
                         let _ = cx.update(|cx| {
                             if let Some((chosen, cat, chosen_dir)) = answer {
@@ -5734,6 +5770,18 @@ mod tests {
         // chosen already, or not there
         assert_eq!(super::with_resume_data(vec![p("a.iso.hdpart"), p("a.iso.hdpart.json")], |_| true).len(), 2);
         assert_eq!(super::with_resume_data(vec![p("a.iso.hdpart")], |_| false).len(), 1);
+    }
+
+    #[test]
+    fn a_download_about_to_start_keeps_the_program_open() {
+        let gid = "test-starting";
+        assert!(super::try_claim_asking(gid));
+        let asked = super::AskGuard(gid.into());
+        let starting = super::Starting::new();
+        assert!(super::starting() >= 2);
+        drop(starting);
+        drop(asked);
+        assert!(!super::is_asking(gid));
     }
 
     #[test]

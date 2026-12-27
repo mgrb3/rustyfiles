@@ -2824,6 +2824,8 @@ pub struct Settings {
     pub hd_auto_extract_recycle: bool,
     /// Show "Download from a link…" in the folder background right-click menu.
     pub hd_context_menu: bool,
+    /// Bring rustyfiles to the front automatically when a download or torrent starts.
+    pub hd_bring_to_front: bool,
     /// What to do when downloading a file whose name already exists in the target folder:
     /// `"ask"`, `"rename"`, `"replace"`, or `"cancel"`.
     #[serde(default = "default_hd_existing_file")]
@@ -3579,6 +3581,7 @@ impl Default for Settings {
             hd_auto_extract: false,
             hd_auto_extract_recycle: false,
             hd_context_menu: true,
+            hd_bring_to_front: false,
             hd_existing_file: default_hd_existing_file(),
             hd_recycle_bin_action: default_hd_recycle_bin_action(),
             hd_autostart_unfinished_torrents: false,

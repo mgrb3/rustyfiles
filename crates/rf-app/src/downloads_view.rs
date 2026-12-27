@@ -6025,6 +6025,15 @@ pub(crate) fn format_limit_kbps(kbps: u64) -> String {
     }
 }
 
+pub(crate) fn window_open(cx: &App) -> bool {
+    if !DOWNLOADS_WINDOW_OPEN.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    cx.try_global::<OpenWindow>()
+        .and_then(|w| w.0)
+        .is_some_and(|h| cx.windows().iter().any(|w| *w == AnyWindowHandle::from(h)))
+}
+
 struct OpenWindow(Option<WindowHandle<DownloadsWindow>>);
 impl Global for OpenWindow {}
 
