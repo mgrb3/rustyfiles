@@ -3090,32 +3090,7 @@ pub fn is_link(text: &str) -> bool {
 type Ask = (String, PathBuf, Vec<(String, u64)>, Vec<usize>, Option<String>, std::sync::mpsc::Sender<Option<(Vec<usize>, Option<String>, PathBuf)>>);
 
 /// Shows the torrent's files as a folder tree with check boxes over a main window (the one in front when it is one); "İndir" sends
-/// the ticked ones (`torrent_choice`). Without a main window the suggested files are taken.
-fn choose_files(
-    name: String,
-    dir: PathBuf,
-    files: Vec<(String, u64)>,
-    suggested: Vec<usize>,
-    category: Option<String>,
-    reply: std::sync::mpsc::Sender<Option<(Vec<usize>, Option<String>, PathBuf)>>,
-    cx: &mut gpui::App,
-) {
-    let mains = crate::workspace::main_windows(cx);
-    // (only a main window paints the choice: one in front that is Settings or DirectLook would leave the download waiting)
-    let win = cx.active_window().filter(|w| mains.iter().any(|m| m.window_id() == w.window_id())).or_else(|| mains.first().copied());
-    let Some(win) = win else {
-        let _ = reply.send(Some((suggested, category, dir)));
-        return;
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = reply.send(rx.recv().ok().flatten().map(|chosen| (chosen, category, dir)));
-    });
-    // (a window that is gone drops the sender: "cancelled")
-    let _ = win.update(cx, move |_, window, cx| crate::torrent_choice::open(name, files, suggested, tx, window, cx));
-}
-
-/// Asks which of the torrent's files to download ([`choose_files`]). For single-file magnets,
+/// the ticked ones, chosen category, and chosen folder (`torrent_choice`). For single-file magnets,
 /// shows the compact `ask_save_folder_with_category` dialog instead.
 /// Before prompting, checks the Recycle Bin for the torrent's top-level name in `dir` (magnet & torrent sweet spot).
 fn ask_files(
@@ -3149,7 +3124,7 @@ fn ask_files(
             );
             return;
         }
-        choose_files(name, dir, files, suggested, initial_category, reply, cx);
+        crate::torrent_choice::open_window(name, files, suggested, initial_category, None, dir, reply, cx);
     };
     show_choice(name, dir, files, suggested, initial_category, reply, cx);
 }
@@ -4609,7 +4584,9 @@ fn download_torrent_with_ref(file: PathBuf, dir: PathBuf, source_page: Option<St
                     std::thread::spawn(move || {
                         let _ = otx.send(rx.recv().ok().flatten());
                     });
-                    choose_files(name, chosen_dir, files, suggested, auto_cat.map(|c| c.id), tx, cx);
+                    let init_cat = url_cat.as_ref().map(|c| c.id.clone());
+                    let init_dir = url_cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
+                    crate::torrent_choice::open_window(name, files, suggested, init_cat, url_reason, init_dir, tx, cx);
                     cx.spawn(async move |cx| {
                         let answer = orx.await.ok().flatten();
                         let _ = cx.update(|cx| {
@@ -4627,7 +4604,7 @@ fn download_torrent_with_ref(file: PathBuf, dir: PathBuf, source_page: Option<St
                                     Some(chosen),
                                     cx,
                                 );
-                            } else if !crate::workspace::any_main_window(cx) && !standalone_window_open() {
+                            } else if !crate::workspace::any_main_window(cx) && !crate::torrent_choice::window_open(cx) && !standalone_window_open() {
                                 crate::last_window::settle(cx, false);
                             }
                         });
@@ -4671,7 +4648,7 @@ fn download_torrent_with_ref(file: PathBuf, dir: PathBuf, source_page: Option<St
                             start_one_file_torrent(file.clone(), cat, chosen, tname.clone(), replace, parsed_ok, cx);
                         }),
                         std::rc::Rc::new(|cx| {
-                            if !crate::workspace::any_main_window(cx) && !standalone_window_open() {
+                            if !crate::workspace::any_main_window(cx) && !crate::torrent_choice::window_open(cx) && !standalone_window_open() {
                                 crate::last_window::settle(cx, false);
                             }
                         }),
@@ -5182,7 +5159,7 @@ fn download_source_with_options_and_files(
             {
                 maybe_auto_extract(place, is_torrent, cat, cx);
             }
-            if !crate::workspace::any_main_window(cx) && !standalone_window_open() {
+            if !crate::workspace::any_main_window(cx) && !crate::torrent_choice::window_open(cx) && !standalone_window_open() {
                 crate::last_window::settle(cx, false);
             }
         })),

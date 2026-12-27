@@ -225,23 +225,23 @@ pub fn searching_bar(id: impl Into<ElementId>, p: &Palette) -> AnyElement {
     div().relative().h(px(6.)).w_full().rounded_full().overflow_hidden().bg(p.divider).child(stripe).into_any_element()
 }
 
-/// One look at the add-on: its downloads (torrents with their piece maps), or `None`
+/// One look at the add-on: its downloads (torrents with their piece maps; the files only of the torrents in `expanded`), or `None`
 /// when it is not running. With `allow_autostart` it is started when downloads were left unfinished.
-fn fetch(rpc: &Option<Rpc>, allow_autostart: bool) -> (Option<Rpc>, Option<Vec<Live>>) {
+fn fetch(rpc: &Option<Rpc>, allow_autostart: bool, expanded: &[String]) -> (Option<Rpc>, Option<Vec<Live>>) {
     if let Some(r) = rpc
-        && let Some(list) = list_of(r)
+        && let Some(list) = list_of(r, expanded)
     {
         return (Some(r.clone()), Some(list));
     }
     let next = crate::hyperdownload::running()
         .or_else(|| (allow_autostart && crate::hyperdownload::has_unfinished_jobs()).then(|| crate::hyperdownload::connect().ok()).flatten());
     let Some(r) = next else { return (None, None) };
-    let list = list_of(&r).unwrap_or_default();
+    let list = list_of(&r, expanded).unwrap_or_default();
     (Some(r), Some(list))
 }
 
 /// `None` when it does not answer: a list with a part missing would look as if downloads had gone.
-fn list_of(r: &Rpc) -> Option<Vec<Live>> {
+fn list_of(r: &Rpc, expanded: &[String]) -> Option<Vec<Live>> {
     let mut all: Vec<Value> = Vec::new();
     for (m, p) in [("aria2.tellActive", vec![]), ("aria2.tellWaiting", vec![json!(0), json!(1000)])] {
         let Value::Array(a) = r.call(m, p).ok()? else { return None };
@@ -257,6 +257,9 @@ fn list_of(r: &Rpc) -> Option<Vec<Live>> {
             && let Ok(full) = r.call("aria2.tellStatus", vec![json!(l.gid)])
         {
             l.map = full.get("hdMap").and_then(Value::as_str).unwrap_or_default().to_string();
+            if expanded.contains(&l.gid) {
+                l.files = parse_torrent_files(&full);
+            }
         }
         l
     };
@@ -636,6 +639,15 @@ struct DoneCacheKey {
     date_bucket: u64,
 }
 
+pub struct TfTreeCache {
+    gid: String,
+    files_len: usize,
+    sort: (crate::torrent_choice::SortCol, bool),
+    tree: crate::torrent_choice::Tree,
+    ext_chips: Vec<(String, usize)>,
+    all_folder_paths: std::collections::HashSet<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum QueuePower {
     #[default]
@@ -684,6 +696,8 @@ pub struct DownloadsView {
     there: Vec<bool>,
     free: Option<u64>,
     history_gen: u64,
+    /// Torrent GID whose live file manager panel is expanded (at most one at a time so shared filter inputs never double-mount).
+    expanded_torrent: Option<String>,
     /// Current filter mode (All -> Torrents -> Downloads -> All).
     filter: KindFilter,
     /// Active sort column and direction (`true` = ascending).
@@ -713,6 +727,20 @@ pub struct DownloadsView {
     done_ext: Option<String>,
     done_date: DateFilter,
     done_sort: (DoneSortCol, bool),
+    /// "Manage files & priority" panel filters & sorting.
+    tf_search: Option<Entity<rf_ui::input::InputState>>,
+    tf_search_val: String,
+    tf_min_mb: Option<Entity<rf_ui::input::InputState>>,
+    tf_min_mb_val: String,
+    tf_size_unit: crate::torrent_choice::SizeUnit,
+    tf_ext: Option<String>,
+    tf_sort: (crate::torrent_choice::SortCol, bool),
+    tf_open_folders: std::collections::HashMap<String, bool>,
+    tf_filter_closed: std::collections::HashSet<String>,
+    tf_last_filter_key: (String, Option<String>, u64),
+    tf_tree_cache: std::cell::RefCell<Option<TfTreeCache>>,
+    tf_scroll: gpui::UniformListScrollHandle,
+    tf_inputs_reset: bool,
     /// The torrent whose "Trackers & peers" panel is open, and what was last read for it.
     expanded_trackers: Option<String>,
     tracker_meta: Option<Value>,
@@ -745,13 +773,18 @@ impl DownloadsView {
             let mut last_limits: Option<std::time::Instant> = None;
             let mut miss_counts: std::collections::HashMap<String, u8> = std::collections::HashMap::new();
             loop {
-                let Ok((rpc, exp_trackers)) = this.update(cx, |v, _| {
+                let Ok((rpc, expanded, exp_trackers)) = this.update(cx, |v, _| {
+                    let exp = if v.view_tab == ViewTab::Downloaded {
+                        Vec::new()
+                    } else {
+                        v.expanded_torrent.iter().cloned().collect::<Vec<_>>()
+                    };
                     let trk = if v.view_tab == ViewTab::Downloaded {
                         None
                     } else {
                         v.expanded_trackers.clone()
                     };
-                    (v.rpc.clone(), trk)
+                    (v.rpc.clone(), exp, trk)
                 }) else {
                     break;
                 };
@@ -771,7 +804,7 @@ impl DownloadsView {
                 let (rpc, live, trk_data, limits_new) = cx
                     .background_executor()
                     .spawn(async move {
-                        let (r, l) = fetch(&rpc, allow_autostart);
+                        let (r, l) = fetch(&rpc, allow_autostart, &expanded);
                         let trk = trk_gid.map(|g| {
                             let (trackers, peers) = crate::hyperdownload::trackers_and_peers(&g);
                             (g, trackers, peers)
@@ -788,6 +821,17 @@ impl DownloadsView {
                     // Prune stale GIDs from selection/expanded sets only when we have a live snapshot.
                     if let Some(rows) = live.as_ref() {
                         let live_ids: std::collections::HashSet<&str> = rows.iter().map(|d| d.gid.as_str()).collect();
+                        if v.expanded_torrent.as_deref().is_some_and(|g| !live_ids.contains(g)) {
+                            v.expanded_torrent = None;
+                            v.tf_ext = None;
+                            v.tf_search_val.clear();
+                            v.tf_min_mb_val.clear();
+                            v.tf_open_folders.clear();
+                            v.tf_filter_closed.clear();
+                            v.tf_last_filter_key = (String::new(), None, 0);
+                            *v.tf_tree_cache.borrow_mut() = None;
+                            v.tf_inputs_reset = true;
+                        }
                         v.selected.retain(|g| live_ids.contains(g.as_str()));
                         if v.anchor.as_deref().is_some_and(|a| !live_ids.contains(a)) {
                             v.anchor = None;
@@ -991,6 +1035,7 @@ impl DownloadsView {
             there: Vec::new(),
             free: None,
             history_gen: 0,
+            expanded_torrent: None,
             filter: prefs.filter,
             sort: prefs.sort,
             selected: std::collections::HashSet::new(),
@@ -1009,6 +1054,19 @@ impl DownloadsView {
             done_ext: None,
             done_date: DateFilter::All,
             done_sort: (DoneSortCol::Date, false),
+            tf_search: None,
+            tf_search_val: String::new(),
+            tf_min_mb: None,
+            tf_min_mb_val: String::new(),
+            tf_size_unit: crate::torrent_choice::SizeUnit::Mb,
+            tf_ext: None,
+            tf_sort: (crate::torrent_choice::SortCol::Name, true),
+            tf_open_folders: std::collections::HashMap::new(),
+            tf_filter_closed: std::collections::HashSet::new(),
+            tf_last_filter_key: (String::new(), None, 0),
+            tf_tree_cache: std::cell::RefCell::new(None),
+            tf_scroll: gpui::UniformListScrollHandle::new(),
+            tf_inputs_reset: false,
             expanded_trackers: None,
             tracker_meta: None,
             tracker_peers: None,
@@ -1216,13 +1274,24 @@ impl DownloadsView {
         cx.notify();
     }
 
+    fn toggle_tf_sort(&mut self, col: crate::torrent_choice::SortCol, cx: &mut Context<Self>) {
+        if self.tf_sort.0 == col {
+            self.tf_sort.1 = !self.tf_sort.1;
+        } else {
+            self.tf_sort = (col, !matches!(col, crate::torrent_choice::SortCol::Size));
+        }
+        cx.notify();
+    }
+
     fn cycle_done_date(&mut self, cx: &mut Context<Self>) {
         self.done_date = self.done_date.next();
         cx.notify();
     }
 
     fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
-        self.search.as_ref().is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window))
+        [&self.search, &self.tf_search, &self.tf_min_mb]
+            .into_iter()
+            .any(|opt| opt.as_ref().is_some_and(|e| e.read(cx).focus_handle(cx).is_focused(window)))
     }
 
     fn clear_focused_nonempty_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1231,6 +1300,22 @@ impl DownloadsView {
                 s.update(cx, |st, cx| st.set_value("", window, cx));
             }
             self.search_query.clear();
+            cx.notify();
+            return true;
+        }
+        if self.tf_search.as_ref().is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)) && !self.tf_search_val.is_empty() {
+            if let Some(ref s) = self.tf_search {
+                s.update(cx, |st, cx| st.set_value("", window, cx));
+            }
+            self.tf_search_val.clear();
+            cx.notify();
+            return true;
+        }
+        if self.tf_min_mb.as_ref().is_some_and(|s| s.read(cx).focus_handle(cx).is_focused(window)) && !self.tf_min_mb_val.is_empty() {
+            if let Some(ref s) = self.tf_min_mb {
+                s.update(cx, |st, cx| st.set_value("", window, cx));
+            }
+            self.tf_min_mb_val.clear();
             cx.notify();
             return true;
         }
@@ -1477,6 +1562,9 @@ impl DownloadsView {
         let method = if delete_files { "hd.removeWithFiles" } else { "aria2.remove" };
         for g in &gids {
             self.selected.remove(g);
+            if self.expanded_torrent.as_deref() == Some(g.as_str()) {
+                self.expanded_torrent = None;
+            }
         }
         self.command_many(method, gids, cx);
         cx.notify();
@@ -1503,6 +1591,10 @@ impl DownloadsView {
             .collect();
         for g in &gids {
             self.selected.remove(g);
+            if self.expanded_torrent.as_deref() == Some(g.as_str()) {
+                self.expanded_torrent = None;
+                *self.tf_tree_cache.borrow_mut() = None;
+            }
         }
         if let Some(ref mut rows) = self.live {
             rows.retain(|d| !gids.contains(&d.gid));
@@ -1751,6 +1843,10 @@ impl DownloadsView {
                 }));
             }
             if row.torrent && !row.searching && !row.choosing {
+                let (m, g) = (me.clone(), row.gid.clone());
+                items.push(Item::action(t!("Dosyaları ve önceliği yönet"), icon(L::ListChecks), move |_, cx| {
+                    let _ = m.update(cx, |v, cx| v.toggle_torrent_files(g.clone(), cx));
+                }));
                 let (m_t, g_t) = (me.clone(), row.gid.clone());
                 items.push(Item::action(t!("İzleyiciler ve eşler"), icon(L::Network), move |_, cx| {
                     let _ = m_t.update(cx, |v, cx| v.toggle_trackers_panel(g_t.clone(), cx));
@@ -1880,8 +1976,9 @@ impl DownloadsView {
     /// Forces an immediate live status refresh (used after RPC mutations like setUrl / forceStart / speed limit).
     fn refresh_now(&mut self, cx: &mut Context<Self>) {
         let rpc = self.rpc.clone();
+        let expanded: Vec<String> = self.expanded_torrent.iter().cloned().collect();
         cx.spawn(async move |this, cx| {
-            let (r, live) = cx.background_executor().spawn(async move { fetch(&rpc, false) }).await;
+            let (r, live) = cx.background_executor().spawn(async move { fetch(&rpc, false, &expanded) }).await;
             let _ = this.update(cx, |v, cx| {
                 v.rpc = r;
                 v.live = live;
@@ -1889,6 +1986,55 @@ impl DownloadsView {
             });
         })
         .detach();
+    }
+
+    /// Expands or collapses the live file manager panel under a torrent row.
+    fn toggle_torrent_files(&mut self, gid: String, cx: &mut Context<Self>) {
+        if self.expanded_torrent.as_deref() == Some(gid.as_str()) {
+            self.expanded_torrent = None;
+        } else {
+            self.expanded_torrent = Some(gid);
+        }
+        self.tf_ext = None;
+        self.tf_search_val.clear();
+        self.tf_min_mb_val.clear();
+        self.tf_open_folders.clear();
+        self.tf_filter_closed.clear();
+        self.tf_last_filter_key = (String::new(), None, 0);
+        *self.tf_tree_cache.borrow_mut() = None;
+        self.tf_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+        self.tf_inputs_reset = true;
+        cx.notify();
+    }
+
+    /// Sets one or more torrent files' priorities live (`0` = skip, `1` = normal, `2` = high) with optimistic UI update.
+    fn set_file_priorities(&mut self, gid: String, pairs: Vec<(usize, u8)>, cx: &mut Context<Self>) {
+        if pairs.is_empty() {
+            return;
+        }
+        let Some(rpc) = self.rpc.clone() else { return };
+        if let Some(ref mut rows) = self.live
+            && let Some(row) = rows.iter_mut().find(|r| r.gid == gid)
+        {
+            for &(rpc_idx, pri) in &pairs {
+                if let Some(f) = row.files.iter_mut().find(|f| f.index == rpc_idx) {
+                    f.selected = pri > 0;
+                    f.priority = pri;
+                }
+            }
+        }
+        let payload: Vec<Value> = pairs.into_iter().map(|(idx, pri)| json!([idx, pri])).collect();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = rpc.call("hd.setFilePriorities", vec![json!(gid), Value::Array(payload)]);
+            })
+            .detach();
+        cx.notify();
+    }
+
+    /// Sets one torrent file's priority live: `0` = skip/exclude, `1` = normal (include), `2` = high priority (download first).
+    fn set_file_priority(&mut self, gid: String, file_index: usize, priority: u8, cx: &mut Context<Self>) {
+        self.set_file_priorities(gid, vec![(file_index, priority)], cx);
     }
 
     /// Toggles sequential download mode (first/last pieces + sliding window in order) for a live torrent.
@@ -2965,6 +3111,54 @@ impl Render for DownloadsView {
             .detach();
             self.search = Some(e);
         }
+        if self.tf_search.is_none() {
+            let e = cx.new(|cx| rf_ui::input::InputState::new(window, cx).placeholder(t!("Ada göre filtrele…")));
+            cx.observe(&e, |this: &mut Self, state, cx| {
+                let next = state.read(cx).value().to_string();
+                if next != this.tf_search_val {
+                    this.tf_search_val = next;
+                    cx.notify();
+                }
+            })
+            .detach();
+            self.tf_search = Some(e);
+        }
+        if self.tf_min_mb.is_none() {
+            let e = cx.new(|cx| rf_ui::input::InputState::new(window, cx).placeholder("Min"));
+            let sub = cx.subscribe_in(&e, window, |this: &mut Self, state, ev: &rf_ui::input::InputEvent, window, cx| {
+                if let rf_ui::input::InputEvent::Change = ev {
+                    let raw = state.read(cx).value().to_string();
+                    let cleaned = crate::torrent_choice::digits_only(&raw);
+                    if cleaned != raw {
+                        state.update(cx, |s, cx| s.set_value(cleaned.clone(), window, cx));
+                    }
+                    if this.tf_min_mb_val != cleaned {
+                        this.tf_min_mb_val = cleaned;
+                        cx.notify();
+                    }
+                }
+            });
+            self._input_subs.push(sub);
+            self.tf_min_mb = Some(e);
+        }
+        if self.tf_inputs_reset {
+            self.tf_inputs_reset = false;
+            if let Some(ref s) = self.tf_search {
+                s.update(cx, |st, cx| st.set_value("", window, cx));
+            }
+            if let Some(ref s) = self.tf_min_mb {
+                s.update(cx, |st, cx| st.set_value("", window, cx));
+            }
+        }
+        if self.expanded_torrent.is_some() {
+            let min_bytes = crate::torrent_choice::parse_min_size(&self.tf_min_mb_val, self.tf_size_unit);
+            let fkey = (self.tf_search_val.trim().to_lowercase(), self.tf_ext.clone(), min_bytes);
+            if fkey != self.tf_last_filter_key {
+                self.tf_filter_closed.clear();
+                self.tf_last_filter_key = fkey;
+                self.tf_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            }
+        }
         let p = Palette::for_window(window);
         let me = cx.entity().downgrade();
         let (seeding, live) = self.visible_live_and_seeding();
@@ -3088,10 +3282,27 @@ impl Render for DownloadsView {
                 list = list.child(div().px_2().py_3().text_sm().text_color(p.text_secondary).child(line));
             }
             for d in &live {
+                let expanded = d.torrent && self.expanded_torrent.as_deref() == Some(d.gid.as_str());
                 let exp_trk = d.torrent && self.expanded_trackers.as_deref() == Some(d.gid.as_str());
                 let selected = self.selected.contains(&d.gid);
                 let cat = self.category_for_live(d).cloned();
-                list = list.child(live_row(d, cat.as_ref(), exp_trk, selected, &p, me.clone()));
+                list = list.child(live_row(d, cat.as_ref(), expanded, exp_trk, selected, &p, me.clone()));
+                if expanded {
+                    let tf_state = TfFilterState {
+                        search: self.tf_search.as_ref(),
+                        search_val: &self.tf_search_val,
+                        min_mb: self.tf_min_mb.as_ref(),
+                        min_mb_val: &self.tf_min_mb_val,
+                        size_unit: self.tf_size_unit,
+                        ext: self.tf_ext.as_deref(),
+                        sort: self.tf_sort,
+                        open_folders: &self.tf_open_folders,
+                        filter_closed: &self.tf_filter_closed,
+                        tree_cache: &self.tf_tree_cache,
+                        scroll: &self.tf_scroll,
+                    };
+                    list = list.child(torrent_files_panel(d, &tf_state, &p, me.clone()));
+                }
                 if exp_trk {
                     list = list.child(trackers_peers_panel(d, self.tracker_meta.as_ref(), self.tracker_peers.as_ref(), &p, me.clone()));
                 }
@@ -3156,10 +3367,27 @@ impl Render for DownloadsView {
                 list = list.child(div().px_2().py_3().text_sm().text_color(p.text_secondary).child(t!("Şu an seed edilen torrent yok.")));
             }
             for d in &seeding {
+                let expanded = self.expanded_torrent.as_deref() == Some(d.gid.as_str());
                 let exp_trk = self.expanded_trackers.as_deref() == Some(d.gid.as_str());
                 let selected = self.selected.contains(&d.gid);
                 let cat = self.category_for_live(d).cloned();
-                list = list.child(seeding_row(d, cat.as_ref(), exp_trk, selected, &p, me.clone()));
+                list = list.child(seeding_row(d, cat.as_ref(), expanded, exp_trk, selected, &p, me.clone()));
+                if expanded {
+                    let tf_state = TfFilterState {
+                        search: self.tf_search.as_ref(),
+                        search_val: &self.tf_search_val,
+                        min_mb: self.tf_min_mb.as_ref(),
+                        min_mb_val: &self.tf_min_mb_val,
+                        size_unit: self.tf_size_unit,
+                        ext: self.tf_ext.as_deref(),
+                        sort: self.tf_sort,
+                        open_folders: &self.tf_open_folders,
+                        filter_closed: &self.tf_filter_closed,
+                        tree_cache: &self.tf_tree_cache,
+                        scroll: &self.tf_scroll,
+                    };
+                    list = list.child(torrent_files_panel(d, &tf_state, &p, me.clone()));
+                }
                 if exp_trk {
                     list = list.child(trackers_peers_panel(d, self.tracker_meta.as_ref(), self.tracker_peers.as_ref(), &p, me.clone()));
                 }
@@ -3872,7 +4100,7 @@ fn category_badge(cat: &crate::hd_categories::Category) -> AnyElement {
         .into_any_element()
 }
 
-fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers: bool, selected: bool, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, expanded: bool, exp_trackers: bool, selected: bool, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
     let paused = d.status == "paused";
     let failed = d.status == "error";
     let sizes = if d.searching {
@@ -3944,7 +4172,8 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers
     } else {
         segment_bar(&d.segments, d.total, d.done, p)
     };
-    let (g1, g2, g_trk, g_sel, g_drag, g_ctx, d_dbl, m1, m2, m_trk, m_sel, m_drag, m_ctx, m_dbl) = (
+    let (g1, g2, g3, g_trk, g_sel, g_drag, g_ctx, d_dbl, m1, m2, m3, m_trk, m_sel, m_drag, m_ctx, m_dbl) = (
+        d.gid.clone(),
         d.gid.clone(),
         d.gid.clone(),
         d.gid.clone(),
@@ -3952,6 +4181,7 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers
         d.gid.clone(),
         d.gid.clone(),
         d.clone(),
+        me.clone(),
         me.clone(),
         me.clone(),
         me.clone(),
@@ -3997,6 +4227,25 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 let _ = m_trk.update(cx, |v, cx| v.toggle_trackers_panel(g_trk.clone(), cx));
+            })
+    });
+    let files_btn = (d.torrent && !d.searching && !d.choosing).then(|| {
+        let hover = p.hover;
+        div()
+            .id(("dl-files", hash_of(&d.gid)))
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .cursor_pointer()
+            .when(expanded, |el| el.bg(p.accent.opacity(0.16)))
+            .hover(move |s| s.bg(hover))
+            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Dosyaları ve önceliği yönet"), cx))
+            .child(Icon::new(L::ListChecks).size(px(15.)).text_color(if expanded { p.accent } else { p.text_secondary }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                let _ = m3.update(cx, |v, cx| v.toggle_torrent_files(g3.clone(), cx));
             })
     });
     let d_tgl = d.clone();
@@ -4086,8 +4335,22 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers
                 // (own line: at the bar's side the longer texts ran over it)
                 .child(div().w_full().truncate().text_xs().text_color(if failed || !d.error.is_empty() { p.danger } else { p.text_tertiary }).child(caption)),
         )
-        .child(h_flex().flex_shrink_0().gap_1().justify_end().children(watch_btn).children(trackers_btn).child(toggle).child(cancel))
+        .child(h_flex().flex_shrink_0().gap_1().justify_end().children(watch_btn).children(trackers_btn).children(files_btn).child(toggle).child(cancel))
         .into_any_element()
+}
+
+struct TfFilterState<'a> {
+    search: Option<&'a Entity<rf_ui::input::InputState>>,
+    search_val: &'a str,
+    min_mb: Option<&'a Entity<rf_ui::input::InputState>>,
+    min_mb_val: &'a str,
+    size_unit: crate::torrent_choice::SizeUnit,
+    ext: Option<&'a str>,
+    sort: (crate::torrent_choice::SortCol, bool),
+    open_folders: &'a std::collections::HashMap<String, bool>,
+    filter_closed: &'a std::collections::HashSet<String>,
+    tree_cache: &'a std::cell::RefCell<Option<TfTreeCache>>,
+    scroll: &'a gpui::UniformListScrollHandle,
 }
 
 fn type_chip_btn(id: impl Into<ElementId>, label: String, on: bool, p: &Palette, on_click: impl Fn(&mut App) + 'static) -> AnyElement {
@@ -4156,6 +4419,587 @@ fn done_sort_header(sort: (DoneSortCol, bool), p: &Palette, me: WeakEntity<Downl
         .into_any_element()
 }
 
+/// Live file manager expanded under a torrent row: collapsible folder tree matching the torrent choice dialog,
+/// filter/sort by name, file type, and size; toggle matching files on/off; and toggle High/Normal priority for selected files only.
+fn torrent_files_panel(d: &Live, tf: &TfFilterState<'_>, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+    use crate::torrent_choice::{Mark, SortCol, Tree};
+
+    let mut panel = v_flex()
+        .id(("dl-tf-panel", hash_of(&d.gid)))
+        .ml(px(44.))
+        .mr_2()
+        .mb_2()
+        .px_3()
+        .py_2p5()
+        .gap_2()
+        .rounded(theme::RADIUS_SM)
+        .bg(p.card_bg)
+        .border_1()
+        .border_color(p.divider)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+    if d.files.is_empty() {
+        return panel.child(div().text_xs().text_color(p.text_tertiary).child(t!("Henüz dosya yok."))).into_any_element();
+    }
+
+    let gid_hash = hash_of(&d.gid);
+    let min_bytes = crate::torrent_choice::parse_min_size(tf.min_mb_val, tf.size_unit);
+    let is_filtered = !tf.search_val.trim().is_empty() || tf.ext.is_some() || min_bytes > 0;
+
+    let (matched, rows, ext_chips, all_folder_paths) = {
+        let mut slot = tf.tree_cache.borrow_mut();
+        let hit = slot
+            .as_ref()
+            .is_some_and(|c| c.gid == d.gid && c.files_len == d.files.len() && c.sort == tf.sort);
+        if hit {
+            let c = slot.as_mut().unwrap();
+            for (i, f) in d.files.iter().enumerate() {
+                if let Some(chk) = c.tree.checked.get_mut(i) {
+                    *chk = f.selected;
+                }
+            }
+            c.tree.apply_open_map(tf.open_folders);
+        } else {
+            let raw_files: Vec<(String, u64)> = d
+                .files
+                .iter()
+                .map(|f| {
+                    let p_str = if f.path.trim().is_empty() { f.name.clone() } else { f.path.clone() };
+                    (p_str, f.length)
+                })
+                .collect();
+            let suggested: Vec<usize> = d.files.iter().enumerate().filter(|(_, f)| f.selected).map(|(i, _)| i).collect();
+            let mut tree = Tree::new(&raw_files, &suggested);
+            tree.sort_by(tf.sort.0, tf.sort.1);
+            tree.apply_open_map(tf.open_folders);
+            let ext_chips = top_type_chips(d.files.iter().filter_map(|f| crate::torrent_choice::file_ext(&f.name)), 12);
+            let all_folder_paths = tree.all_folder_paths();
+            *slot = Some(TfTreeCache {
+                gid: d.gid.clone(),
+                files_len: d.files.len(),
+                sort: tf.sort,
+                tree,
+                ext_chips,
+                all_folder_paths,
+            });
+        }
+        let c = slot.as_ref().unwrap();
+        let matched = c.tree.matching_files(tf.search_val, tf.ext, min_bytes);
+        let rows = if is_filtered {
+            c.tree.visible_rows_filtered(&matched, tf.filter_closed)
+        } else {
+            c.tree.rows()
+        };
+        (matched, rows, c.ext_chips.clone(), c.all_folder_paths.clone())
+    };
+    let has_folders = !all_folder_paths.is_empty();
+
+    let total_files = d.files.len();
+    let total_selected = d.files.iter().filter(|f| f.selected).count();
+    let selected_bytes: u64 = d.files.iter().filter(|f| f.selected).map(|f| f.length).sum();
+
+    // Matching files (0-based indices into `d.files`)
+    let matching_indices: Vec<usize> = (0..total_files).filter(|&i| matched.get(i).copied().unwrap_or(false)).collect();
+    let select_all_pairs: Vec<(usize, u8)> = matching_indices
+        .iter()
+        .copied()
+        .filter(|&i| !d.files[i].selected)
+        .map(|i| (d.files[i].index, 1u8))
+        .collect();
+    let mut none_pool: Vec<usize> = matching_indices
+        .iter()
+        .copied()
+        .filter(|&i| d.files[i].selected)
+        .collect();
+    if none_pool.len() >= total_selected && !none_pool.is_empty() {
+        none_pool.pop();
+    }
+    let select_none_pairs: Vec<(usize, u8)> = none_pool.into_iter().map(|i| (d.files[i].index, 0u8)).collect();
+
+    // High <-> Normal button operates strictly on SELECTED matching files (never selects unselected files!).
+    let selected_vis_indices: Vec<usize> = matching_indices
+        .iter()
+        .copied()
+        .filter(|&i| d.files[i].selected)
+        .collect();
+    let all_sel_high = !selected_vis_indices.is_empty() && selected_vis_indices.iter().all(|&i| d.files[i].priority == 2);
+    let pri_target: u8 = if all_sel_high { 1 } else { 2 };
+    let pri_label: &'static str = if all_sel_high { t!("Normal") } else { t!("Yüksek") };
+    let pri_pairs: Vec<(usize, u8)> = selected_vis_indices.iter().map(|&i| (d.files[i].index, pri_target)).collect();
+
+    let hover = p.hover;
+    let border = p.border;
+    let make_toolbar_btn = |tag: &str, label: &'static str, pairs: Vec<(usize, u8)>, active_style: bool| {
+        let disabled = pairs.is_empty();
+        let gid_b = d.gid.clone();
+        let m_b = me.clone();
+        div()
+            .id(("dl-tf-bulk", hash_of(&format!("{gid_hash}:{tag}"))))
+            .h(px(26.))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .flex_shrink_0()
+            .rounded(theme::RADIUS_SM)
+            .border_1()
+            .border_color(if active_style && !disabled { p.accent.opacity(0.6) } else { border })
+            .bg(if active_style && !disabled { p.accent.opacity(0.16) } else { p.hover.opacity(0.55) })
+            .text_xs()
+            .text_color(if disabled { p.text_tertiary.opacity(0.5) } else if active_style { p.accent } else { p.text })
+            .when(!disabled, |el| el.cursor_pointer().hover(move |s| s.bg(hover)))
+            .child(label)
+            .when(!disabled, |el| {
+                el.on_click(move |_, _, cx| {
+                    let g = gid_b.clone();
+                    let ps = pairs.clone();
+                    let _ = m_b.update(cx, |v, cx| v.set_file_priorities(g, ps, cx));
+                })
+            })
+    };
+
+    // Row 1 (matches Photo 3): Select all / Select none / High↔Normal / Expand all / Collapse all ... {sel} / {total} · {bytes}
+    let m_exp = me.clone();
+    let m_col = me.clone();
+    let exp_paths = all_folder_paths.clone();
+    let col_paths = all_folder_paths;
+    let mut top_bar = h_flex()
+        .gap_1p5()
+        .items_center()
+        .flex_wrap()
+        .child(make_toolbar_btn("all", t!("Tümünü seç"), select_all_pairs, false))
+        .child(make_toolbar_btn("none", t!("Hiçbiri"), select_none_pairs, false))
+        .child(make_toolbar_btn("pri", pri_label, pri_pairs, all_sel_high));
+    if has_folders {
+        top_bar = top_bar
+            .child(
+                div()
+                    .id(("dl-tf-expand-all", gid_hash))
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(border)
+                    .bg(p.hover.opacity(0.4))
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(t!("Tümünü genişlet"))
+                    .on_click(move |_, _, cx| {
+                        let paths = exp_paths.clone();
+                        let _ = m_exp.update(cx, |v, cx| {
+                            if is_filtered {
+                                v.tf_filter_closed.clear();
+                            } else {
+                                for fp in paths {
+                                    v.tf_open_folders.insert(fp, true);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }),
+            )
+            .child(
+                div()
+                    .id(("dl-tf-collapse-all", gid_hash))
+                    .h(px(26.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded(theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(border)
+                    .bg(p.hover.opacity(0.4))
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .child(t!("Tümünü daralt"))
+                    .on_click(move |_, _, cx| {
+                        let paths = col_paths.clone();
+                        let _ = m_col.update(cx, |v, cx| {
+                            if is_filtered {
+                                v.tf_filter_closed = paths;
+                            } else {
+                                for fp in paths {
+                                    v.tf_open_folders.insert(fp, false);
+                                }
+                            }
+                            cx.notify();
+                        });
+                    }),
+            );
+    }
+    top_bar = top_bar
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .flex_shrink_0()
+                .child(format!("{total_selected} / {total_files} · {}", format::size(selected_bytes))),
+        );
+    panel = panel.child(top_bar);
+
+    // Row 2: search input + ≥ Min [MB/GB/KB]
+    let search_box = tf.search.map(|e| {
+        h_flex()
+            .id(("dl-tf-search", gid_hash))
+            .flex_1()
+            .min_w(px(220.))
+            .h(px(28.))
+            .px_2()
+            .gap_1p5()
+            .items_center()
+            .rounded(theme::RADIUS_SM)
+            .bg(p.hover.opacity(0.55))
+            .border_1()
+            .border_color(if !tf.search_val.trim().is_empty() { p.accent.opacity(0.65) } else { p.border })
+            .child(Icon::new(L::Search).size(px(13.)).text_color(p.text_secondary))
+            .child(crate::text_menu::input(e).appearance(false).flex_1())
+    });
+    let m_unit = me.clone();
+    let unit_border = p.border;
+    let min_mb_box = tf.min_mb.map(|e| {
+        h_flex()
+            .id(("dl-tf-minmb", gid_hash))
+            .h(px(28.))
+            .w(px(164.))
+            .pl_2()
+            .pr_1()
+            .gap_1p5()
+            .flex_shrink_0()
+            .items_center()
+            .rounded(theme::RADIUS_SM)
+            .bg(p.hover.opacity(0.55))
+            .border_1()
+            .border_color(if min_bytes > 0 { p.accent.opacity(0.65) } else { p.border })
+            .child(div().text_xs().text_color(p.text_tertiary).flex_shrink_0().child("≥"))
+            .child(crate::text_menu::input(e).appearance(false).flex_1())
+            .child(
+                div()
+                    .id(("dl-tf-size-unit", gid_hash))
+                    .h(px(20.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.hover)
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(unit_border))
+                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Birim değiştir (MB → GB → KB)"), cx))
+                    .child(tf.size_unit.label())
+                    .on_click(move |_, _, cx| {
+                        let _ = m_unit.update(cx, |v, cx| {
+                            v.tf_size_unit = v.tf_size_unit.next();
+                            cx.notify();
+                        });
+                    }),
+            )
+    });
+    panel = panel.child(h_flex().gap_2().items_center().flex_wrap().children(search_box).children(min_mb_box));
+
+    if ext_chips.len() >= 2 {
+        let mut chip_row = h_flex().gap_1p5().items_center().flex_wrap();
+        let m_all = me.clone();
+        chip_row = chip_row.child(type_chip_btn(("dl-tf-ext-all", gid_hash), t!("Tümü").to_string(), tf.ext.is_none(), p, move |cx| {
+            let _ = m_all.update(cx, |v, cx| {
+                v.tf_ext = None;
+                cx.notify();
+            });
+        }));
+        for (ix, (ext, count)) in ext_chips.iter().enumerate() {
+            let on = tf.ext == Some(ext.as_str());
+            let ext_click = ext.clone();
+            let m_e = me.clone();
+            let cid = hash_of(&format!("{gid_hash}:{ix}:{ext}"));
+            chip_row = chip_row.child(type_chip_btn(("dl-tf-ext", cid), format!("{ext} ({count})"), on, p, move |cx| {
+                let _ = m_e.update(cx, |v, cx| {
+                    v.tf_ext = if v.tf_ext.as_deref() == Some(ext_click.as_str()) { None } else { Some(ext_click.clone()) };
+                    cx.notify();
+                });
+            }));
+        }
+        panel = panel.child(chip_row);
+    }
+
+    // Sortable column header matching Photo 3: Name ↑ | Type | Size
+    let tf_header_btn = |tag: &str, label: &'static str, col: SortCol, width: Option<f32>, align_right: bool| {
+        let active = (tf.sort.0 == col).then_some(tf.sort.1);
+        let m = me.clone();
+        let id = hash_of(&format!("{gid_hash}:{tag}"));
+        let mut el = h_flex()
+            .id(("dl-tf-sort", id))
+            .gap_1()
+            .items_center()
+            .cursor_pointer()
+            .px_1()
+            .py_0p5()
+            .rounded(theme::RADIUS_SM)
+            .text_xs()
+            .text_color(if active.is_some() { p.accent } else { p.text_tertiary })
+            .hover(move |s| s.bg(hover))
+            .on_click(move |_, _, cx| {
+                let _ = m.update(cx, |v, cx| v.toggle_tf_sort(col, cx));
+            });
+        if align_right {
+            el = el.justify_end();
+        }
+        if let Some(w) = width {
+            el = el.w(px(w)).flex_shrink_0();
+        } else {
+            el = el.flex_1().min_w_0();
+        }
+        el.child(label).when_some(active, |d, asc| d.child(Icon::new(if asc { L::ChevronUp } else { L::ChevronDown }).size(px(11.))))
+    };
+    panel = panel.child(
+        h_flex()
+            .px_2()
+            .pb_1()
+            .gap_2()
+            .items_center()
+            .border_b_1()
+            .border_color(p.divider)
+            .child(div().w(px(18. + 8. + 16. + 8. + 15.)).flex_shrink_0())
+            .child(tf_header_btn("name", t!("Ad"), SortCol::Name, None, false))
+            .child(tf_header_btn("type", t!("Tür"), SortCol::FileType, Some(72.), false))
+            .child(tf_header_btn("size", t!("Boyut"), SortCol::Size, Some(88.), true)),
+    );
+
+    if rows.is_empty() {
+        return panel.child(div().py_2().text_xs().text_color(p.text_tertiary).child(t!("Eşleşen dosya yok."))).into_any_element();
+    }
+
+    let row_count = rows.len();
+    let rows_rc = std::rc::Rc::new(rows);
+    let matched_rc = std::rc::Rc::new(matched);
+    let gid_ul = d.gid.clone();
+    let me_ul = me.clone();
+    let p_ul = p.clone();
+    let list_h = px((row_count.min(14) as f32 * 30.0).max(30.0));
+    let tree_list = div()
+        .w_full()
+        .h(list_h)
+        .when(row_count > 14, |el| el.on_scroll(|_, _, cx| cx.stop_propagation()))
+        .child(
+        gpui::uniform_list(("dl-tf-tree", gid_hash), row_count, move |range: std::ops::Range<usize>, _window, cx| {
+            let mut out = Vec::with_capacity(range.len());
+            let _ = me_ul.update(cx, |v, _| {
+                let Some(live_row) = v.live.as_deref().and_then(|arr| arr.iter().find(|x| x.gid == gid_ul)) else {
+                    return;
+                };
+                let cache_ref = v.tf_tree_cache.borrow();
+                let Some(cache) = cache_ref.as_ref().filter(|c| c.gid == gid_ul) else {
+                    return;
+                };
+                let tree = &cache.tree;
+                for pos in range {
+                    let Some(&node_ix) = rows_rc.get(pos) else { continue };
+                    let Some(node) = tree.nodes.get(node_ix) else { continue };
+                    let is_folder = node.is_folder();
+                    let fpath = tree.folder_path(node_ix).to_string();
+                    let mark = if is_filtered {
+                        tree.mark_filtered(node_ix, &matched_rc)
+                    } else {
+                        tree.mark(node_ix)
+                    };
+                    let open = if is_filtered {
+                        !v.tf_filter_closed.contains(&fpath)
+                    } else {
+                        tree.open.get(node_ix).copied().unwrap_or(false)
+                    };
+                    let on = mark != Mark::None;
+                    let ftype = crate::torrent_choice::file_type_label(&node.name, is_folder);
+                    let row_key = hash_of(&format!("{}:{}:{node_ix}", gid_ul, fpath));
+
+                    let sub_files: Vec<usize> = if is_filtered {
+                        tree.matched_files_under(node_ix, &matched_rc)
+                    } else {
+                        tree.order[node.files.clone()].to_vec()
+                    };
+                    let want_on = mark != Mark::All;
+                    let toggle_pairs: Vec<(usize, u8)> = if want_on {
+                        sub_files
+                            .iter()
+                            .copied()
+                            .filter_map(|i| live_row.files.get(i).filter(|f| !f.selected).map(|f| (f.index, 1u8)))
+                            .collect()
+                    } else {
+                        let mut off: Vec<usize> = sub_files
+                            .iter()
+                            .copied()
+                            .filter(|&i| live_row.files.get(i).is_some_and(|f| f.selected))
+                            .collect();
+                        if off.len() >= total_selected && !off.is_empty() {
+                            off.pop();
+                        }
+                        off.into_iter()
+                            .filter_map(|i| live_row.files.get(i).map(|f| (f.index, 0u8)))
+                            .collect()
+                    };
+
+                    let box_el = div()
+                        .size(px(16.))
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(if on { p_ul.accent } else { p_ul.border })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(on, |el| el.bg(p_ul.accent))
+                        .when(mark == Mark::All, |el| el.child(Icon::new(L::Check).size(px(12.)).text_color(p_ul.accent_text)))
+                        .when(mark == Mark::Some, |el| el.child(Icon::new(L::Minus).size(px(12.)).text_color(p_ul.accent_text)));
+
+                    let fpath_chev = fpath.clone();
+                    let m_chev = me_ul.clone();
+                    let chevron = div()
+                        .id(("dl-tf-chev", row_key))
+                        .size(px(18.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .when(is_folder, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(hover))
+                                .child(Icon::new(if open { L::ChevronDown } else { L::ChevronRight }).size(px(14.)).text_color(p_ul.text_secondary))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let fp = fpath_chev.clone();
+                                    let _ = m_chev.update(cx, |v, cx| {
+                                        if is_filtered {
+                                            if !v.tf_filter_closed.remove(&fp) {
+                                                v.tf_filter_closed.insert(fp);
+                                            }
+                                        } else {
+                                            let cur = v.tf_open_folders.get(&fp).copied().unwrap_or(open);
+                                            v.tf_open_folders.insert(fp, !cur);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                        });
+
+                    let file_info = (!is_folder)
+                        .then(|| tree.order.get(node.files.start).copied())
+                        .flatten()
+                        .and_then(|fi| live_row.files.get(fi));
+
+                    let pri_pill = file_info.and_then(|f| {
+                        if !f.selected {
+                            return None;
+                        }
+                        let is_high = f.priority == 2;
+                        let (gid_pri, idx_pri, next_pri, me_pri) = (gid_ul.clone(), f.index, if is_high { 1u8 } else { 2u8 }, me_ul.clone());
+                        Some(
+                            div()
+                                .id(("dl-tf-pri", row_key))
+                                .px_1p5()
+                                .py_0p5()
+                                .flex_shrink_0()
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .bg(if is_high { p_ul.accent.opacity(0.2) } else { gpui::transparent_black() })
+                                .text_color(if is_high { p_ul.accent } else { p_ul.text_tertiary })
+                                .hover(move |s| s.bg(hover))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = me_pri.update(cx, |v, cx| v.set_file_priority(gid_pri.clone(), idx_pri, next_pri, cx));
+                                })
+                                .child(h_flex().gap_1().items_center().child(Icon::new(L::Star).size(px(10.))).child(if is_high { t!("Yüksek") } else { t!("Normal") })),
+                        )
+                    });
+
+                    let size_cell = if let Some(f) = file_info {
+                        let frac = if f.length > 0 { (f.completed.min(f.length) as f32 / f.length as f32).clamp(0.0, 1.0) } else { 0.0 };
+                        let pct = (frac * 100.0) as u32;
+                        let show_pct = f.selected && pct > 0 && pct < 100;
+                        v_flex()
+                            .w(px(88.))
+                            .flex_shrink_0()
+                            .items_end()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p_ul.text_secondary)
+                                    .child(if show_pct { format!("{pct}% · {}", format::size(f.length)) } else { format::size(node.bytes) }),
+                            )
+                            .when(show_pct, |el| {
+                                el.child(
+                                    div()
+                                        .h(px(2.))
+                                        .w(px(64.))
+                                        .rounded_full()
+                                        .bg(p_ul.divider)
+                                        .child(div().h_full().w(relative(frac)).rounded_full().bg(if f.priority == 2 { p_ul.accent } else { p_ul.accent.opacity(0.7) })),
+                                )
+                            })
+                            .into_any_element()
+                    } else {
+                        div().w(px(88.)).flex_shrink_0().text_right().text_xs().text_color(p_ul.text_secondary).child(format::size(node.bytes)).into_any_element()
+                    };
+
+                    let gid_row = gid_ul.clone();
+                    let m_row = me_ul.clone();
+                    let can_toggle = !toggle_pairs.is_empty();
+                    out.push(
+                        h_flex()
+                            .id(("dl-tf-row", row_key))
+                            .w_full()
+                            .h(px(30.))
+                            .pl(px(8. + 18. * node.depth as f32))
+                            .pr_2()
+                            .gap_2()
+                            .items_center()
+                            .when(can_toggle, |el| el.cursor_pointer())
+                            .rounded(theme::RADIUS_SM)
+                            .hover(move |s| s.bg(hover))
+                            .child(chevron)
+                            .child(box_el)
+                            .child(Icon::new(if is_folder { L::Folder } else { L::File }).size(px(15.)).text_color(if is_folder { p_ul.accent } else { p_ul.text_secondary }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(if on || is_folder { p_ul.text } else { p_ul.text_tertiary })
+                                    .child(node.name.clone()),
+                            )
+                            .children(pri_pill)
+                            .child(div().w(px(72.)).flex_shrink_0().truncate().text_xs().text_color(p_ul.text_secondary).child(ftype))
+                            .child(size_cell)
+                            .when(can_toggle, |el| {
+                                el.on_click(move |_, _, cx| {
+                                    let g = gid_row.clone();
+                                    let ps = toggle_pairs.clone();
+                                    let _ = m_row.update(cx, |v, cx| v.set_file_priorities(g, ps, cx));
+                                })
+                            }),
+                    );
+                }
+            });
+            out
+        })
+        .track_scroll(tf.scroll)
+        .size_full(),
+    );
+
+    panel.child(tree_list).into_any_element()
+}
+
 /// The line under a seeding torrent: its peers, its share ratio and what it has sent. Pure.
 fn seeding_caption(d: &Live) -> String {
     let ratio = if d.total > 0 { d.uploaded as f64 / d.total as f64 } else { 0.0 };
@@ -4164,9 +5008,9 @@ fn seeding_caption(d: &Live) -> String {
 
 /// A finished torrent in the Seeding list: stays here when paused (like Downloading) until the original files are deleted
 /// or the user explicitly removes it.
-fn seeding_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers: bool, selected: bool, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
-    let (gid, g_trk, g_sel, g_drag, g_ctx, d_dbl, d_tog) = (d.gid.clone(), d.gid.clone(), d.gid.clone(), d.gid.clone(), d.gid.clone(), d.clone(), d.clone());
-    let (m_trk, m_tog, m_del, m_sel, m_drag, m_ctx, m_dbl) = (me.clone(), me.clone(), me.clone(), me.clone(), me.clone(), me.clone(), me);
+fn seeding_row(d: &Live, cat: Option<&crate::hd_categories::Category>, expanded: bool, exp_trackers: bool, selected: bool, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
+    let (gid, g_files, g_trk, g_sel, g_drag, g_ctx, d_dbl, d_tog) = (d.gid.clone(), d.gid.clone(), d.gid.clone(), d.gid.clone(), d.gid.clone(), d.gid.clone(), d.clone(), d.clone());
+    let (m_files, m_trk, m_tog, m_del, m_sel, m_drag, m_ctx, m_dbl) = (me.clone(), me.clone(), me.clone(), me.clone(), me.clone(), me.clone(), me.clone(), me);
     let paused = d.seed_paused;
     let hover = p.hover;
     let trackers_btn = (!d.searching && !d.choosing).then(|| {
@@ -4185,6 +5029,24 @@ fn seeding_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_track
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 let _ = m_trk.update(cx, |v, cx| v.toggle_trackers_panel(g_trk.clone(), cx));
+            })
+    });
+    let files_btn = (!d.searching && !d.choosing).then(|| {
+        div()
+            .id(("dl-seed-files", hash_of(&d.gid)))
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(theme::RADIUS_SM)
+            .cursor_pointer()
+            .when(expanded, |el| el.bg(p.accent.opacity(0.16)))
+            .hover(move |s| s.bg(hover))
+            .tooltip(|_, cx| rf_ui::tooltip::label(t!("Dosyaları ve önceliği yönet"), cx))
+            .child(Icon::new(L::ListChecks).size(px(15.)).text_color(if expanded { p.accent } else { p.text_secondary }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                let _ = m_files.update(cx, |v, cx| v.toggle_torrent_files(g_files.clone(), cx));
             })
     });
     let toggle_btn = icon_button(
@@ -4277,7 +5139,7 @@ fn seeding_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_track
                 .child(div().w_full().child(bar))
                 .child(div().w_full().truncate().text_xs().text_color(p.text_tertiary).child(seeding_caption(d))),
         )
-        .child(h_flex().flex_shrink_0().justify_end().gap_1().children(trackers_btn).child(toggle_btn).child(stop))
+        .child(h_flex().flex_shrink_0().justify_end().gap_1().children(trackers_btn).children(files_btn).child(toggle_btn).child(stop))
         .into_any_element()
 }
 
@@ -4301,7 +5163,7 @@ fn peer_row(v: &Value) -> Option<PeerRow> {
     })
 }
 
-/// The Trackers & peers panel shown under a torrent row (it scrolls on its own).
+/// The Trackers & peers panel shown under a torrent row (scroll-isolated like `torrent_files_panel`).
 fn trackers_peers_panel(d: &Live, trackers: Option<&Value>, peers: Option<&Value>, p: &Palette, me: WeakEntity<DownloadsView>) -> AnyElement {
     let gid_reann = d.gid.clone();
     let gid_add = d.gid.clone();
