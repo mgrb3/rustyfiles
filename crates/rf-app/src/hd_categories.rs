@@ -666,13 +666,22 @@ pub fn prune_missing_paths() {
 }
 
 pub fn remove(id: &str) {
-    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut store) = load_for_write_unlocked() else { return };
-    let before = store.categories.len();
-    store.categories.retain(|c| c.id != id);
-    if store.categories.len() != before {
-        store.assignments.retain(|_, v| v != id);
-        save_unlocked(&store);
+    let removed = {
+        let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut store) = load_for_write_unlocked() else { return };
+        let before = store.categories.len();
+        store.categories.retain(|c| c.id != id);
+        if store.categories.len() != before {
+            store.assignments.retain(|_, v| v != id);
+            save_unlocked(&store);
+            true
+        } else {
+            false
+        }
+    };
+    // Call hd_history AFTER dropping hd_categories::IO_LOCK to keep lock ordering strictly history -> categories.
+    if removed {
+        crate::hd_history::clear_category(id);
     }
 }
 
@@ -717,6 +726,31 @@ pub fn assign_paths(paths: &[PathBuf], cat_id: Option<&str>) {
         changed |= c;
     }
     if changed {
+        save_unlocked(&store);
+    }
+}
+
+pub fn remove_paths(paths: &[PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut store) = load_for_write_unlocked() else { return };
+    let mut changed = false;
+    for p in paths {
+        changed |= store.assignments.remove(&path_key(p)).is_some();
+    }
+    if changed {
+        save_unlocked(&store);
+    }
+}
+
+pub fn clear_paths() {
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut store) = load_for_write_unlocked() else { return };
+    let before = store.assignments.len();
+    store.assignments.retain(|k, _| !k.starts_with("path:"));
+    if store.assignments.len() != before {
         save_unlocked(&store);
     }
 }

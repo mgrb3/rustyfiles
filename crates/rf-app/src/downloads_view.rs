@@ -1083,7 +1083,7 @@ impl DownloadsView {
         if d.seeding {
             for e in &self.history {
                 if e.torrent && e.name == d.name {
-                    if let Some(c) = self.cat_store.for_path(&e.path) {
+                    if let Some(c) = e.category.as_deref().and_then(|id| self.cat_store.find(id)).or_else(|| self.cat_store.for_path(&e.path)) {
                         return Some(c);
                     }
                 }
@@ -1115,8 +1115,10 @@ impl DownloadsView {
         {
             return true;
         }
-        self.cat_store
-            .for_path(&e.path)
+        e.category
+            .as_deref()
+            .and_then(|id| self.cat_store.find(id))
+            .or_else(|| self.cat_store.for_path(&e.path))
             .is_some_and(|c| c.name.to_lowercase().contains(q))
     }
 
@@ -1228,7 +1230,10 @@ impl DownloadsView {
                                 None => true,
                             }
                             && match self.active_category.as_deref() {
-                                Some(cid) => self.cat_store.for_path(&e.path).map(|c| c.id.as_str()) == Some(cid),
+                                Some(cid) => {
+                                    e.category.as_deref() == Some(cid)
+                                        || self.cat_store.for_path(&e.path).map(|c| c.id.as_str()) == Some(cid)
+                                }
                                 None => true,
                             }
                     })
@@ -2095,6 +2100,7 @@ impl DownloadsView {
             .spawn(async move {
                 crate::hd_categories::assign_gids(&gids_bg, cat_id.as_deref());
                 crate::hd_categories::assign_paths(&matching_history_paths, cat_id.as_deref());
+                hd_history::set_category_many(&matching_history_paths, cat_id);
                 if let (Some(r), Some(dir)) = (rpc, folder) {
                     let dir_s = dir.display().to_string();
                     for g in pending_gids {
@@ -2118,6 +2124,7 @@ impl DownloadsView {
             cx.background_executor()
                 .spawn(async move {
                     crate::hd_categories::assign_paths(&selected_done, Some(&cid));
+                    hd_history::set_category_many(&selected_done, Some(cid));
                 })
                 .detach();
             return;
@@ -2189,7 +2196,7 @@ impl DownloadsView {
                         String::new()
                     };
                     if let Some((p, clean_name)) = crate::hyperdownload::resolve_torrent_place(&v, None, &roots) {
-                        crate::hd_categories::copy_gid_to_path(&gid, &p);
+                        let category = crate::hd_categories::copy_gid_to_path(&gid, &p);
                         hd_history::record_if_absent(Entry {
                             name: clean_name,
                             path: p,
@@ -2197,6 +2204,7 @@ impl DownloadsView {
                             source,
                             torrent: true,
                             finished_ms: hd_history::now_ms(),
+                            category,
                         });
                     }
                 }
@@ -3458,6 +3466,7 @@ impl Render for DownloadsView {
                                             cx.background_executor()
                                                 .spawn(async move {
                                                     crate::hd_categories::assign_paths(&ps, Some(&cid));
+                                                    hd_history::set_category_many(&ps, Some(cid));
                                                 })
                                                 .detach();
                                         })
@@ -3470,6 +3479,7 @@ impl Render for DownloadsView {
                                     cx.background_executor()
                                         .spawn(async move {
                                             crate::hd_categories::assign_paths(&ps, None);
+                                            hd_history::set_category_many(&ps, None);
                                         })
                                         .detach();
                                 }));
@@ -3505,7 +3515,10 @@ impl Render for DownloadsView {
             let done_type_chips = top_type_chips(
                 self.history.iter().filter_map(|e| {
                     let cat_ok = match self.active_category.as_deref() {
-                        Some(cid) => self.cat_store.for_path(&e.path).map(|c| c.id.as_str()) == Some(cid),
+                        Some(cid) => {
+                            e.category.as_deref() == Some(cid)
+                                || self.cat_store.for_path(&e.path).map(|c| c.id.as_str()) == Some(cid)
+                        }
                         None => true,
                     };
                     if self.filter.matches(e.torrent) && cat_ok {
@@ -3598,7 +3611,11 @@ impl Render for DownloadsView {
                                 let Some(e) = v.history.get(i) else { continue };
                                 let there = v.there.get(i).copied().unwrap_or(true);
                                 let selected = v.selected_done.contains(&e.path);
-                                let cat = v.cat_store.for_path(&e.path);
+                                let cat = e
+                                    .category
+                                    .as_deref()
+                                    .and_then(|id| v.cat_store.find(id))
+                                    .or_else(|| v.cat_store.for_path(&e.path));
                                 out.push(done_row(i, e, there, selected, cat, &p_ul, me_ul.clone()));
                             }
                         });
@@ -3610,7 +3627,11 @@ impl Render for DownloadsView {
             } else {
                 for &(i, e, there) in &done_items {
                     let selected = self.selected_done.contains(&e.path);
-                    let cat = self.cat_store.for_path(&e.path);
+                    let cat = e
+                        .category
+                        .as_deref()
+                        .and_then(|id| self.cat_store.find(id))
+                        .or_else(|| self.cat_store.for_path(&e.path));
                     list = list.child(done_row(i, e, there, selected, cat, &p, me.clone()));
                 }
             }
@@ -5476,6 +5497,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                                 crate::hd_categories::assign_path(&dest, Some(cid));
                                 crate::hd_categories::assign_path(&src, None);
                             }
+                            hd_history::relocate(&src, dest);
                             (t.on_progress)(total_items, idx as u32 + 1, None);
                         }
                         return Ok(true);
@@ -5532,6 +5554,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                     if primary_src != primary_dest {
                         crate::hd_categories::assign_path(&primary_src, None);
                     }
+                    hd_history::relocate(&primary_src, primary_dest.clone());
                     hd_history::record_if_absent(Entry {
                         name: ss.name.clone(),
                         path: primary_dest.clone(),
@@ -5539,6 +5562,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                         source: ss.source.clone(),
                         torrent: true,
                         finished_ms: hd_history::now_ms(),
+                        category: seed_cat.clone(),
                     });
                     let new_dir = if ss.was_root_dir && primary_dest.is_dir() && !preserve_rel { primary_dest } else { dest_dir };
                     assign(reseed.start(&ss, &new_dir));
@@ -5704,6 +5728,7 @@ fn show_done_menu(
                 cx.background_executor()
                     .spawn(async move {
                         crate::hd_categories::assign_paths(&paths, Some(&cid));
+                        hd_history::set_category_many(&paths, Some(cid));
                     })
                     .detach();
             }));
@@ -5716,6 +5741,7 @@ fn show_done_menu(
                 cx.background_executor()
                     .spawn(async move {
                         crate::hd_categories::assign_paths(&paths, None);
+                        hd_history::set_category_many(&paths, None);
                     })
                     .detach();
             }));
@@ -5807,7 +5833,7 @@ fn done_row(
                         cx.notify();
                     }
                     let paths = v.visible_done_paths().into_iter().filter(|p| v.selected_done.contains(p)).collect::<Vec<_>>();
-                    let cat = v.cat_store.for_path(&p_ctx).map(|c| c.id.clone());
+                    let cat = ctx_entry.category.clone().or_else(|| v.cat_store.for_path(&p_ctx).map(|c| c.id.clone()));
                     (paths, v.cat_store.categories.clone(), cat)
                 })
                 .unwrap_or_else(|_| (vec![p_ctx.clone()], Vec::new(), None));
@@ -6194,6 +6220,7 @@ mod tests {
             source: String::new(),
             torrent,
             finished_ms: 0,
+            category: None,
         };
         assert_eq!(entry_file_type(&mk("movie.1080p.mkv", false)), "MKV");
         assert_eq!(entry_file_type(&mk("archive.tar.gz", false)), "GZ");

@@ -5181,7 +5181,7 @@ fn download_source_with_options_and_files(
                                     .or_else(|| (tracked_gid != gid).then(|| crate::hd_categories::carry_gid_to_path(&gid, &place)).flatten())
                                     .or_else(|| active_category.clone())
                             };
-                            let extract_cat = category;
+                            let extract_cat = category.clone();
                             let extract_place = place.clone();
                             crate::hd_history::record(crate::hd_history::Entry {
                                 name,
@@ -5190,6 +5190,7 @@ fn download_source_with_options_and_files(
                                 source: history_source(&source, &url, &v),
                                 torrent,
                                 finished_ms: crate::hd_history::now_ms(),
+                                category,
                             });
                             *extract_slot_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some((extract_place, torrent, extract_cat));
                         }
