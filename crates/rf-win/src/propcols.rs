@@ -599,7 +599,7 @@ impl PropSource for SystemSource {
         // (asked on the caller's own thread: a placeholder's attributes are read without recalling it.
         // The caller only reads plain local folders: network shares are left out by the view, because
         // this call has no time limit of its own.)
-        let mut file_size = 0;
+        let file_size;
         match std::fs::symlink_metadata(path) {
             Ok(md) => {
                 file_size = md.len();
