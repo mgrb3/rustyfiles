@@ -16514,12 +16514,16 @@ impl Render for FolderView {
             .on_action(cx.listener(|this, _: &CopyToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Copy, cx)))
             .on_action(cx.listener(|this, _: &MoveToOtherPane, _, cx| this.to_other_pane(rf_win::fileops::Transfer::Move, cx)))
             .on_action(cx.listener(|this, _: &DeleteItems, w, cx| {
-                if !this.bin_delete(w, cx) {
+                if let Some(dv) = this.downloads.clone().filter(|_| matches!(this.location(), Location::Downloads)) {
+                    dv.update(cx, |v, cx| v.trigger_delete_key(w, cx));
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(false, w, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &DeletePermanently, w, cx| {
-                if !this.bin_delete(w, cx) {
+                if let Some(dv) = this.downloads.clone().filter(|_| matches!(this.location(), Location::Downloads)) {
+                    dv.update(cx, |v, cx| v.trigger_delete_key(w, cx));
+                } else if !this.bin_delete(w, cx) {
                     this.delete_selected(true, w, cx)
                 }
             }))

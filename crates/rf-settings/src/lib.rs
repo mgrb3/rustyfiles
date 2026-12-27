@@ -2814,12 +2814,22 @@ pub struct Settings {
     pub ferry_inbox: String,
     /// Where HyperDownload puts what the browsers hand it; empty: the Downloads folder (HyperDownload issues 1 and 3).
     pub hd_downloads: String,
+    /// Ask where to save before starting a download (from browser, link, or `.torrent`). Turn off with "Don't ask again".
+    pub hd_ask_folder: bool,
     /// Automatically extract supported archives when a download finishes.
     #[serde(default)]
     pub hd_auto_extract: bool,
     /// Move the original archive to Recycle Bin after successful auto-extraction (direct downloads only).
     #[serde(default)]
     pub hd_auto_extract_recycle: bool,
+    /// What to do when downloading a file whose name already exists in the target folder:
+    /// `"ask"`, `"rename"`, `"replace"`, or `"cancel"`.
+    #[serde(default = "default_hd_existing_file")]
+    pub hd_existing_file: String,
+    /// What to do when downloading a file that already exists in the Windows Recycle Bin:
+    /// `"ask"`, `"restore"`, `"redownload"`, or `"cancel"`.
+    #[serde(default = "default_hd_recycle_bin_action")]
+    pub hd_recycle_bin_action: String,
     /// Auto-start HyperDownload on launch when unfinished torrents exist in persisted session state.
     #[serde(default)]
     pub hd_autostart_unfinished_torrents: bool,
@@ -3563,14 +3573,25 @@ impl Default for Settings {
             ferry_name: String::new(),
             ferry_inbox: String::new(),
             hd_downloads: String::new(),
+            hd_ask_folder: true,
             hd_auto_extract: false,
             hd_auto_extract_recycle: false,
+            hd_existing_file: default_hd_existing_file(),
+            hd_recycle_bin_action: default_hd_recycle_bin_action(),
             hd_autostart_unfinished_torrents: false,
             ferry_auto_accept_trusted: true,
             settings_recent: Vec::new(),
             settings_page: String::new(),
         }
     }
+}
+
+fn default_hd_existing_file() -> String {
+    "ask".to_string()
+}
+
+fn default_hd_recycle_bin_action() -> String {
+    "ask".to_string()
 }
 
 impl Global for Settings {}

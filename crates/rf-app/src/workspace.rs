@@ -2826,6 +2826,11 @@ fn route_ipc_step(msg: String, cx: &mut App) -> RouteStep {
         crate::hyperdownload::follow(gid.to_string(), cx);
         return RouteStep::Done(true);
     }
+    // a .torrent file or magnet: link handed to rustyfiles for folder/category prompting
+    if let Some(target) = msg.trim().strip_prefix(crate::hyperdownload::OPEN_PREFIX) {
+        crate::hyperdownload::open_target(target.to_string(), cx);
+        return RouteStep::Done(true);
+    }
     crate::shell::desktop::open::mark("main: the line to open a place arrived");
     let (msg, ours) = match msg.strip_prefix(SELECT_TAB_PREFIX) {
         Some(file) => (format!("{SELECT_PREFIX}{file}"), true),

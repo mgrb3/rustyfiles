@@ -54,9 +54,9 @@ mod addon_look;
 mod addons;
 mod addons_page;
 mod hyperdownload;
+mod hd_categories;
 #[cfg(windows)]
 mod hyperdrive;
-mod hd_categories;
 mod hd_history;
 mod downloads_view;
 mod archive_dialog;
@@ -1714,6 +1714,14 @@ pub fn main() {
     let quick_search = std::env::args().nth(1).as_deref() == Some(quick_search::LAUNCH_ARG);
     // `--hd-follow=<gid>`: started by HyperDownload's browser host: show that download (in the running window, or in a new one)
     let hd_follow = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-follow=").map(str::to_string));
+    // `--hd-open=<path-or-magnet>`: started by HyperDownload launcher when folder prompting is on
+    let hd_open = std::env::args().nth(1).and_then(|a| a.strip_prefix("--hd-open=").map(str::to_string));
+    // Optional originating page URL passed via `--hd-ref=<url>` for magnet/torrent category matching.
+    let hd_ref = std::env::args().skip(1).find_map(|a| a.strip_prefix("--hd-ref=").map(str::to_string));
+    let hd_open_payload = hd_open.as_deref().map(|target| match hd_ref.as_deref().filter(|r| !r.is_empty() && !r.chars().any(char::is_control)) {
+        Some(r) => format!("{target}\t{r}"),
+        None => target.to_string(),
+    });
     // `--dock`: the dock (see dock/), a process of its own that lives beside the main rustyfiles. `--shell` is the same process under
     // its new name, the shell host (see shell/): the one with the desktop cover, the shell mode and the probe.
     let dock = shell::is_host_arg(std::env::args().nth(1).as_deref());
@@ -1742,7 +1750,7 @@ pub fn main() {
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
     let downloads_window = arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
-    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none());
+    let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none() && hd_open.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
     let explicit_this_pc = win_e || arg.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(workspace::WIN_E_PLACE));
     // Win+E starting a fresh process opens where File Explorer is set to open (This PC or Home).
@@ -1980,6 +1988,7 @@ pub fn main() {
         _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
+        _ if hd_open_payload.is_some() => format!("{}{}", hyperdownload::OPEN_PREFIX, hd_open_payload.as_deref().unwrap_or_default()),
         _ if no_window || background_start => search_pipe::START_MSG.to_string(),
         _ if select.is_some() => format!("{}{}", workspace::SELECT_PREFIX, select.as_deref().unwrap_or_default()),
         _ if win_e => workspace::WIN_E_ARG.to_string(),
@@ -2087,10 +2096,6 @@ pub fn main() {
     // second launches: each comes with the acknowledgement it waits for (the other senders of ipc_tx need none)
     let (launch_tx, launch_rx) = futures::channel::mpsc::unbounded::<(String, rf_win::handover::Ack)>();
     // (this process is the first: its own extra folders open as tabs once the window is there, like second launches do)
-    // (this process is the first one and was started for a browser download: it is shown once the window is there)
-    if let Some(gid) = &hd_follow {
-        let _ = ipc_tx.unbounded_send(format!("{}{gid}", hyperdownload::FOLLOW_PREFIX));
-    }
     if !more_folders.checks.is_empty() {
         let tx = ipc_tx.clone();
         let _ = std::thread::Builder::new().name("rf-more-folders".into()).spawn(move || {
@@ -2260,6 +2265,16 @@ pub fn main() {
             // the start at sign-in: everything but the window
             None if background_start => {
                 start_mark("started in the background");
+                fast_start::remember(cx);
+            }
+            // started by hyperdownload for a download (this process is the first one): only what it has to ask is shown, no folder window
+            None if hd_follow.is_some() || hd_open_payload.is_some() => {
+                let follow = hd_follow.as_ref().map(|gid| format!("{}{gid}", hyperdownload::FOLLOW_PREFIX));
+                let open = hd_open_payload.as_ref().map(|target| format!("{}{target}", hyperdownload::OPEN_PREFIX));
+                for message in follow.into_iter().chain(open) {
+                    let _ = ipc_tx.unbounded_send(message);
+                }
+                start_mark("started for a download");
                 fast_start::remember(cx);
             }
             None => {

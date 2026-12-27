@@ -127,6 +127,10 @@ impl Store {
         match_any_url_in(&self.categories, urls)
     }
 
+    pub fn match_any_url_with_reason(&self, urls: &[&str]) -> Option<(&Category, String)> {
+        match_any_url_with_reason_in(&self.categories, urls)
+    }
+
     pub fn default_seeded() -> Self {
         Self {
             categories: vec![
@@ -631,6 +635,17 @@ pub fn add_url_rule(cat_id: &str, url_or_domain: &str) -> bool {
     cat.urls.push(rule);
     save_unlocked(&store);
     true
+}
+
+/// Persists the last category selected by the user (used as fallback when no auto rule matches).
+pub fn remember_last_category(cat_id: Option<&str>) {
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut store) = load_for_write_unlocked() else { return };
+    let next = cat_id.filter(|id| store.find(id).is_some()).map(str::to_string);
+    if store.last_category != next {
+        store.last_category = next;
+        save_unlocked(&store);
+    }
 }
 
 /// Removes stale `path:*` assignments whose files no longer exist on disk and are no longer in `hd_history`.

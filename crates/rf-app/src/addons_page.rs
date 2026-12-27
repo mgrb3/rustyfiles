@@ -1402,6 +1402,32 @@ fn check_one(id: String, cx: &mut App) {
     .detach();
 }
 
+/// What to do without asking, or to ask: one button for each answer.
+fn answer_pills(id: &'static str, p: &Palette, now: &str, answers: [(&'static str, &'static str); 4], set: fn(&mut crate::settings::Settings, String)) -> AnyElement {
+    let hover = p.hover;
+    let pills = answers.into_iter().enumerate().map(|(ix, (value, label))| {
+        let on = now == value;
+        div()
+            .id((id, ix))
+            .h(px(26.))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .rounded(crate::theme::RADIUS_SM)
+            .border_1()
+            .border_color(if on { p.accent.opacity(0.75) } else { p.border })
+            .bg(if on { p.accent.opacity(0.16) } else { p.hover.opacity(0.45) })
+            .text_xs()
+            .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+            .text_color(if on { p.accent } else { p.text_secondary })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(label)
+            .on_click(move |_, _, cx| crate::settings::update(cx, |s| set(s, value.to_string())))
+    });
+    h_flex().gap_1p5().flex_wrap().items_center().children(pills).into_any_element()
+}
+
 #[derive(Clone, Debug)]
 struct ProxyUiState {
     loaded: bool,
@@ -1826,6 +1852,62 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                     button("hd-window-settings", p, t!("Aç"), |_, cx| { crate::hyperdownload::open_window(vec!["--settings".into()], cx); })));
             }
             out.push(download_folder_card(p, cx));
+            let ask_folder = cx.global::<crate::settings::Settings>().hd_ask_folder;
+            out.push(card(
+                p,
+                L::FolderOpen,
+                t!("İndirmeden önce nereye kaydedileceğini sor"),
+                Some(t!("Tarayıcı, bağlantı veya torrent indirmelerini başlatmadan önce klasör seçmeni ister")),
+                crate::settings_view::switch("hd-ask-folder", p, ask_folder, move |_, cx| {
+                    crate::settings::update(cx, |s| s.hd_ask_folder = !s.hd_ask_folder);
+                }),
+            ));
+            let own = cx.global::<crate::settings::Settings>().hd_own_window;
+            out.push(card(
+                p,
+                L::PictureInPicture2,
+                t!("İndirilenler ayrı pencerede açılsın"),
+                Some(t!("Kenar çubuğundaki hyperdownload satırı, sayfayı sekme yerine kendi penceresinde açar")),
+                crate::settings_view::switch("hd-own-window", p, own, move |_, cx| crate::settings::update(cx, |s| s.hd_own_window = !own)),
+            ));
+            if has_window_exe {
+                let in_tab = cx.global::<crate::settings::Settings>().hd_downloads_in_tab;
+                out.push(card(
+                    p,
+                    L::PanelTop,
+                    t!("İndirilenler rustyfiles sekmesinde açılsın"),
+                    Some(t!("Kenar çubuğundaki hyperdownload satırı, hyperdownload'ın kendi penceresi yerine rustyfiles'ın sayfasını açar")),
+                    crate::settings_view::switch("hd-in-tab", p, in_tab, move |_, cx| crate::settings::update(cx, |s| s.hd_downloads_in_tab = !in_tab)),
+                ));
+            }
+            let existing = cx.global::<crate::settings::Settings>().hd_existing_file.clone();
+            out.push(card(
+                p,
+                L::Copy,
+                t!("Dosya zaten varsa"),
+                Some(t!("Aynı ada sahip bir dosya zaten varsa nasıl davranılacağını belirler")),
+                answer_pills(
+                    "hd-existing",
+                    p,
+                    &existing,
+                    [("ask", t!("Sor")), ("rename", t!("Yeni adla indir")), ("replace", t!("Üzerine yaz")), ("cancel", t!("İptal et"))],
+                    |s, v| s.hd_existing_file = v,
+                ),
+            ));
+            let in_the_bin = cx.global::<crate::settings::Settings>().hd_recycle_bin_action.clone();
+            out.push(card(
+                p,
+                L::Trash,
+                t!("Dosya Geri Dönüşüm Kutusu'ndaysa"),
+                Some(t!("İndirilecek dosya Geri Dönüşüm Kutusu'nda zaten varsa nasıl davranılacağını belirler")),
+                answer_pills(
+                    "hd-recycle",
+                    p,
+                    &in_the_bin,
+                    [("ask", t!("Sor")), ("restore", t!("Geri yükle")), ("redownload", t!("Tekrar indir")), ("cancel", t!("İptal et"))],
+                    |s, v| s.hd_recycle_bin_action = v,
+                ),
+            ));
             let auto_extract = cx.global::<crate::settings::Settings>().hd_auto_extract;
             out.push(card(
                 p,

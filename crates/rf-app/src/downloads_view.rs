@@ -420,6 +420,26 @@ where
     out
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DeletePref {
+    pub(crate) save: bool,
+    pub(crate) delete_files: bool,
+}
+
+fn delete_pref_path() -> Option<PathBuf> {
+    crate::settings::local_data_dir().map(|d| d.join("hyperdownload-delete-pref.json"))
+}
+
+pub(crate) fn load_delete_pref() -> DeletePref {
+    let Some(path) = delete_pref_path() else { return DeletePref::default() };
+    let Ok(bytes) = std::fs::read(path) else { return DeletePref::default() };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else { return DeletePref::default() };
+    DeletePref {
+        save: v.get("save").and_then(Value::as_bool).unwrap_or(false),
+        delete_files: v.get("deleteFiles").and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ViewTab {
     #[default]
@@ -529,6 +549,26 @@ fn save_ui_prefs(prefs: UiPrefs) {
     if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_file_name(format!("hyperdownload-ui-prefs.{}.{n}.tmp", std::process::id()));
+        if std::fs::write(&tmp, bytes).is_ok() {
+            if crate::hd_categories::rename_retry(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+pub(crate) fn save_delete_pref(pref: DeletePref) {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some(path) = delete_pref_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let v = json!({ "save": pref.save, "deleteFiles": pref.delete_files });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&v) {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("hyperdownload-delete-pref.{}.{n}.tmp", std::process::id()));
         if std::fs::write(&tmp, bytes).is_ok() {
             if crate::hd_categories::rename_retry(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
@@ -1287,7 +1327,7 @@ impl DownloadsView {
     fn trigger_delete_key_mode(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         let gids: Vec<String> = self.visible_order_gids().into_iter().filter(|g| self.selected.contains(g)).collect();
         if !gids.is_empty() {
-            self.delete_items(gids, false, cx);
+            self.prompt_delete_selected(gids, window, cx);
             return;
         }
         let done: Vec<PathBuf> = self.visible_done_paths().into_iter().filter(|p| self.selected_done.contains(p)).collect();
@@ -1440,6 +1480,135 @@ impl DownloadsView {
         }
         self.command_many(method, gids, cx);
         cx.notify();
+    }
+
+    /// Handles the `"Stop and remove"` confirmation for direct HTTP downloads, including the race where a download
+    /// finishes while the confirmation dialog is open (accepts pre-snapshotted `(gid, url, name)` hints).
+    fn delete_http_stop_and_remove(&mut self, items: Vec<(String, String, String)>, cx: &mut Context<Self>) {
+        let gids: Vec<String> = items.iter().map(|(g, _, _)| g.clone()).collect();
+        let resolved: Vec<(String, String, String)> = items
+            .into_iter()
+            .map(|(g, snap_url, snap_name)| {
+                let (url, name) = if !snap_url.is_empty() || !snap_name.is_empty() {
+                    (snap_url, snap_name)
+                } else {
+                    self.live
+                        .as_deref()
+                        .and_then(|rows| rows.iter().find(|d| d.gid == g))
+                        .map(|d| (d.url.clone(), d.name.clone()))
+                        .unwrap_or_default()
+                };
+                (g, url, name)
+            })
+            .collect();
+        for g in &gids {
+            self.selected.remove(g);
+        }
+        if let Some(ref mut rows) = self.live {
+            rows.retain(|d| !gids.contains(&d.gid));
+        }
+        cx.background_executor()
+            .spawn(async move {
+                crate::hyperdownload::stop_and_remove_http_gids_with_hints(&resolved);
+            })
+            .detach();
+        cx.notify();
+    }
+
+    fn prompt_delete_selected(&mut self, gids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if gids.is_empty() {
+            return;
+        }
+        let all = self.live.clone().unwrap_or_default();
+        let has_torrent = gids.iter().any(|g| all.iter().any(|d| &d.gid == g && d.torrent));
+        if !has_torrent {
+            let has_active_http = gids
+                .iter()
+                .any(|g| all.iter().any(|d| &d.gid == g && !d.torrent && d.status != "error" && d.status != "complete"));
+            if !has_active_http {
+                self.delete_items(gids, false, cx);
+                return;
+            }
+            let me_yes = cx.entity().downgrade();
+            // Snapshot (gid, url, name) immediately when opening the prompt so hints survive if the download finishes
+            // and leaves `self.live` before the user clicks "Stop and remove".
+            let items_yes: Vec<(String, String, String)> = gids
+                .iter()
+                .map(|g| {
+                    let (u, n) = all
+                        .iter()
+                        .find(|d| &d.gid == g)
+                        .map(|d| (d.url.clone(), d.name.clone()))
+                        .unwrap_or_default();
+                    (g.clone(), u, n)
+                })
+                .collect();
+            let msg = if gids.len() == 1 {
+                all.iter()
+                    .find(|d| d.gid == gids[0])
+                    .map(|d| t!("\"{name}\" şu anda indiriliyor. İndirme durdurulup listeden kaldırılsın mı?").replace("{name}", &d.name))
+                    .unwrap_or_else(|| t!("\"{name}\" şu anda indiriliyor. İndirme durdurulup listeden kaldırılsın mı?").replace("{name}", &gids[0]))
+            } else {
+                t!("{count} seçili indirme etkin. İndirmeler durdurulup listeden kaldırılsın mı?").replace("{count}", &gids.len().to_string())
+            };
+            let buttons = vec![
+                crate::prompt::Button::new(t!("Durdur ve kaldır"), crate::prompt::Kind::Primary, move |_, _, cx| {
+                    let items = items_yes.clone();
+                    let _ = me_yes.update(cx, |v, cx| v.delete_http_stop_and_remove(items, cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ];
+            crate::prompt::show_with_checks(t!("Etkin indirme durdurulsun mu?"), Some(msg), Vec::new(), Vec::new(), buttons, None, window, cx);
+            return;
+        }
+        let pref = load_delete_pref();
+        let save_toggle = std::rc::Rc::new(std::cell::Cell::new(pref.save));
+        let save_a = save_toggle.clone();
+        let save_b = save_toggle.clone();
+        let me_a = cx.entity().downgrade();
+        let me_b = cx.entity().downgrade();
+        let gids_a = gids.clone();
+        let gids_b = gids;
+        let msg = if gids_a.len() == 1 {
+            all.iter()
+                .find(|d| d.gid == gids_a[0])
+                .map(|d| t!("\"{name}\" kaldırılsın mı?\nYalnızca torrent kaydını mı yoksa indirilen dosyaları da mı silmek istediğinizi seçin.").replace("{name}", &d.name))
+                .unwrap_or_else(|| t!("Seçili torrent kaldırılsın mı?").to_string())
+        } else {
+            t!("{count} seçili öğe kaldırılsın mı?\nYalnızca torrent kayıtlarını mı yoksa indirilen dosyaları da mı silmek istediğinizi seçin.").replace("{count}", &gids_a.len().to_string())
+        };
+        let check = crate::prompt::Check {
+            label: t!("Son seçimimi hatırla").into(),
+            note: SharedString::default(),
+            on: save_toggle,
+        };
+        let only_kind = if pref.save && pref.delete_files { crate::prompt::Kind::Normal } else { crate::prompt::Kind::Primary };
+        let files_kind = if pref.save && pref.delete_files { crate::prompt::Kind::Primary } else { crate::prompt::Kind::Normal };
+        crate::prompt::show_with_checks(
+            t!("Torrenti sil"),
+            Some(msg),
+            Vec::new(),
+            vec![check],
+            vec![
+                crate::prompt::Button::new(t!("Yalnızca torrent"), only_kind, move |_, _, cx| {
+                    let p = DeletePref { save: save_a.get(), delete_files: false };
+                    cx.background_executor().spawn(async move { save_delete_pref(p) }).detach();
+                    let _ = me_a.update(cx, |v, cx| v.delete_items(gids_a.clone(), false, cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::new(t!("Torrent ve dosyalar"), files_kind, move |_, _, cx| {
+                    let p = DeletePref { save: save_b.get(), delete_files: true };
+                    cx.background_executor().spawn(async move { save_delete_pref(p) }).detach();
+                    let _ = me_b.update(cx, |v, cx| v.delete_items(gids_b.clone(), true, cx));
+                    Ok(())
+                }),
+                crate::prompt::Button::cancel(),
+            ],
+            None,
+            window,
+            cx,
+        );
     }
 
     fn show_row_menu(&mut self, gid: String, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1658,8 +1827,8 @@ impl DownloadsView {
         items.push(Item::Separator);
         {
             let (m, del_list) = (me.clone(), gids.clone());
-            items.push(Item::action(t!("Sil"), icon(L::Trash), move |_, cx| {
-                let _ = m.update(cx, |v, cx| v.delete_items(del_list.clone(), false, cx));
+            items.push(Item::action(t!("Sil"), icon(L::Trash), move |window, cx| {
+                let _ = m.update(cx, |v, cx| v.prompt_delete_selected(del_list.clone(), window, cx));
             }));
         }
         items.push(Item::Separator);
@@ -1821,7 +1990,29 @@ impl DownloadsView {
     }
 
     fn double_click_live(&mut self, d: Live, cx: &mut Context<Self>) {
-        if d.seeding {
+        if d.awaiting_dir {
+            if crate::hyperdownload::is_asking(&d.gid) {
+                return;
+            }
+            let Some(rpc) = self.rpc.clone() else { return };
+            let gid = d.gid.clone();
+            let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+            rf_win::sta::run(move |owner| {
+                let _ = tx.send(rf_win::dialogs::pick(owner, t!("İndirmenin kaydedileceği klasörü seçin"), rf_win::dialogs::Pick::Folder));
+            });
+            cx.spawn(async move |_, cx| {
+                if let Ok(Some(folder)) = rx.await {
+                    let dir_s = folder.display().to_string();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = rpc.call("aria2.changeOption", vec![json!(gid), json!({ "dir": dir_s })]);
+                            let _ = rpc.call("aria2.unpause", vec![json!(gid)]);
+                        })
+                        .await;
+                }
+            })
+            .detach();
+        } else if d.seeding {
             self.toggle_seeding_pause(d, cx);
         } else {
             let method = if d.status == "paused" || d.status == "error" { "aria2.unpause" } else { "aria2.pause" };
@@ -2872,8 +3063,8 @@ impl Render for DownloadsView {
                     .child(
                         icon_button("dl-sel-delete", L::Trash, t!("Sil"), &p)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                let _ = m_del.update(cx, |v, cx| v.delete_items(selected_gids.clone(), false, cx));
+                            .on_click(move |_, window, cx| {
+                                let _ = m_del.update(cx, |v, cx| v.prompt_delete_selected(selected_gids.clone(), window, cx));
                             }),
                     )
                     .into_any_element()
@@ -2951,8 +3142,8 @@ impl Render for DownloadsView {
                     .child(
                         icon_button("dl-seed-del", L::Trash, t!("Sil"), &p)
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(move |_, _, cx| {
-                                let _ = m_del.update(cx, |v, cx| v.delete_items(selected_gids.clone(), false, cx));
+                            .on_click(move |_, window, cx| {
+                                let _ = m_del.update(cx, |v, cx| v.prompt_delete_selected(selected_gids.clone(), window, cx));
                             }),
                     )
                     .into_any_element()
@@ -3821,8 +4012,8 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_trackers
         });
     let cancel = icon_button(("dl-cancel", hash_of(&d.gid)), L::X, t!("İptal"), p)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            let _ = m2.update(cx, |v, cx| v.delete_items(vec![g2.clone()], false, cx));
+        .on_click(move |_, window, cx| {
+            let _ = m2.update(cx, |v, cx| v.prompt_delete_selected(vec![g2.clone()], window, cx));
         });
     h_flex()
         .id(("dl-live", hash_of(&d.gid)))
@@ -4008,8 +4199,8 @@ fn seeding_row(d: &Live, cat: Option<&crate::hd_categories::Category>, exp_track
     });
     let stop = icon_button(("dl-seed-stop", hash_of(&d.gid)), L::X, t!("Sil"), p)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            let _ = m_del.update(cx, |v, cx| v.delete_items(vec![gid.clone()], false, cx));
+        .on_click(move |_, window, cx| {
+            let _ = m_del.update(cx, |v, cx| v.prompt_delete_selected(vec![gid.clone()], window, cx));
         });
     let bar = if paused {
         div().h(px(6.)).w_full().rounded_full().bg(p.text_tertiary.opacity(0.45)).into_any_element()

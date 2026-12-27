@@ -377,7 +377,13 @@ struct Parts {
 /// (the desktop's cover window, or a window that is itself always-on-top, issue 1026).
 fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, topmost: bool, window: &mut Window, cx: &mut App) {
     let owner = window.window_handle();
-    let width = if parts.rich.is_some() { RICH_W } else { PLAIN_W };
+    let width = if parts.rich.is_some() {
+        RICH_W
+    } else if parts.buttons.len() >= 3 || parts.buttons.iter().map(|b| b.label.chars().count()).sum::<usize>() > 30 {
+        520.
+    } else {
+        PLAIN_W
+    };
     let height = 220.;
     let origin = origin_in_sight(width, height, window, cx);
     let dark = Palette::for_window(window).dark;
@@ -786,6 +792,8 @@ impl Render for DialogView {
                     .min_w(px(96.))
                     .h(px(32.))
                     .px_4()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -897,7 +905,13 @@ impl Render for DialogView {
             .child(
                 v_flex()
                     .relative()
-                    .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
+                    .w(px(if self.rich.is_some() {
+                        RICH_W
+                    } else if self.buttons.len() >= 3 || self.buttons.iter().map(|b| b.label.chars().count()).sum::<usize>() > 30 {
+                        520.
+                    } else {
+                        PLAIN_W
+                    }))
                     // in a small window the body scrolls and the buttons stay in sight
                     .when(held, |d| d.max_h(window.viewport_size().height - px(CARD_MARGIN)))
                     // a window of its own is no taller than the screen's free area: there too the body scrolls

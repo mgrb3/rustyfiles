@@ -1253,41 +1253,129 @@ impl FolderView {
         let device = paths.iter().any(|p| rf_win::fileops::device_named(p));
         let permanent = permanent || device || rf_win::localized::is_network(&paths[0]) || !cx.global::<crate::settings::Settings>().delete_to_bin;
         let ask = delete_asks(false, device, permanent, cx.global::<crate::settings::Settings>().confirm_delete, rf_win::recycle_settings::windows_asks_before_recycling);
-        // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
-        if self.tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
-            let listed = paths.clone();
-            crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+        let continue_delete = |tc_on: bool, paths: Vec<PathBuf>, permanent: bool, ask: bool, device: bool, window: &mut Window, cx: &mut App| {
+            // Total Commander's question (Settings → `tc_confirm_ops`) stands in for the app's own: the items listed, and where they go
+            if tc_on && cx.global::<crate::settings::Settings>().tc_confirm_ops {
+                let listed = paths.clone();
+                crate::tc_confirm::show_delete(&listed, permanent, move |cx| crate::status_center::delete(cx, paths.clone(), permanent), window, cx);
+                return;
+            }
+            if !ask {
+                crate::status_center::delete(cx, paths, permanent);
+                return;
+            }
+            let what = if paths.len() == 1 {
+                format!("\"{}\"", rf_core::history::display_name(&paths[0]))
+            } else {
+                crate::i18n::items(paths.len())
+            };
+            let (title, msg) = if permanent {
+                (t!("Kalıcı olarak silinsin mi?"), format!("{what} {}", t!("geri alınamayacak şekilde silinecek.")))
+            } else {
+                (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
+            };
+            let msg = if device { format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.")) } else { msg };
+            crate::prompt::show(
+                title,
+                Some(msg),
+                None,
+                vec![
+                    crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
+                        crate::status_center::delete(cx, paths.clone(), permanent);
+                        Ok(())
+                    }),
+                    crate::prompt::Button::cancel(),
+                ],
+                window,
+                cx,
+            );
+        };
+        if crate::hyperdownload::has_hdpart_path(&paths) || crate::hyperdownload::daemon_likely_running() {
+            let wh = window.window_handle();
+            let paths_bg = paths.clone();
+            let tc_on = self.tc_on;
+            cx.spawn(async move |_, cx| {
+                let matches = cx
+                    .background_executor()
+                    .spawn(async move { crate::hyperdownload::matching_active_downloads_for_paths(&paths_bg) })
+                    .await;
+                let _ = wh.update(cx, |_, window, cx| {
+                    if matches.is_empty() {
+                        continue_delete(tc_on, paths, permanent, ask, device, window, cx);
+                        return;
+                    }
+                    let all_seeding = matches.iter().all(|(_, _, s)| *s);
+                    let any_seeding = matches.iter().any(|(_, _, s)| *s);
+                    let mut msg = if matches.len() == 1 {
+                        let (_, name, is_seeding) = &matches[0];
+                        match (*is_seeding, permanent) {
+                            (true, true) => t!("\"{name}\" şu anda seed ediliyor. Paylaşımı durdurup dosyayı kalıcı olarak silmek istiyor musunuz?").replace("{name}", name),
+                            (true, false) => t!("\"{name}\" şu anda seed ediliyor. Paylaşımı durdurup dosyayı Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{name}", name),
+                            (false, true) => t!("\"{name}\" şu anda indiriliyor. İndirmeyi durdurup dosyayı kalıcı olarak silmek istiyor musunuz?").replace("{name}", name),
+                            (false, false) => t!("\"{name}\" şu anda indiriliyor. İndirmeyi durdurup dosyayı Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{name}", name),
+                        }
+                    } else {
+                        let n = matches.len().to_string();
+                        match (all_seeding, permanent) {
+                            (true, true) => t!("{n} öğe şu anda seed ediliyor. Paylaşımları durdurup dosyaları kalıcı olarak silmek istiyor musunuz?").replace("{n}", &n),
+                            (true, false) => t!("{n} öğe şu anda seed ediliyor. Paylaşımları durdurup dosyaları Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{n}", &n),
+                            (false, true) => t!("{n} dosya şu anda indiriliyor. İndirmeleri durdurup dosyaları kalıcı olarak silmek istiyor musunuz?").replace("{n}", &n),
+                            (false, false) => t!("{n} dosya şu anda indiriliyor. İndirmeleri durdurup dosyaları Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?").replace("{n}", &n),
+                        }
+                    };
+                    if paths.len() > matches.len() {
+                        let extra = paths.len() - matches.len();
+                        msg = format!("{msg}\n(+{})", crate::i18n::items(extra));
+                    }
+                    if device {
+                        msg = format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin."));
+                    }
+                    let title = if any_seeding && all_seeding {
+                        t!("Aktif paylaşım durdurulsun mu?")
+                    } else {
+                        t!("Aktif indirme durdurulsun mu?")
+                    };
+                    let btn_label = if permanent {
+                        t!("Durdur ve sil")
+                    } else {
+                        t!("Durdur ve Geri Dönüşüm Kutusu'na taşı")
+                    };
+                    let btn_kind = if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary };
+                    let gids: Vec<String> = matches.into_iter().map(|(g, _, _)| g).collect();
+                    crate::prompt::show(
+                        title,
+                        Some(msg),
+                        None,
+                        vec![
+                            crate::prompt::Button::new(btn_label, btn_kind, move |_, _, cx| {
+                                let gids = gids.clone();
+                                let paths = paths.clone();
+                                cx.spawn(async move |cx| {
+                                    let (left, paused) = cx
+                                        .background_executor()
+                                        .spawn(async move { crate::hyperdownload::stop_for_delete(gids, paths, permanent) })
+                                        .await;
+                                    let _ = cx.update(|cx| {
+                                        crate::hyperdownload::remove_once_gone(paused, left.clone(), cx);
+                                        if !left.is_empty() {
+                                            crate::status_center::delete(cx, left, permanent);
+                                        }
+                                    });
+                                })
+                                .detach();
+                                Ok(())
+                            }),
+                            crate::prompt::Button::cancel(),
+                        ],
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .detach();
             return;
         }
-        if !ask {
-            crate::status_center::delete(cx, paths, permanent);
-            return;
-        }
-        let what = if paths.len() == 1 {
-            format!("\"{}\"", rf_core::history::display_name(&paths[0]))
-        } else {
-            crate::i18n::items(paths.len())
-        };
-        let (title, msg) = if permanent {
-            (t!("Kalıcı olarak silinsin mi?"), format!("{what} {}", t!("geri alınamayacak şekilde silinecek.")))
-        } else {
-            (t!("Geri dönüşüm kutusuna taşınsın mı?"), format!("{what} {}", t!("geri dönüşüm kutusuna taşınacak.")))
-        };
-        let msg = if device { format!("{msg} {}", t!("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.")) } else { msg };
-        crate::prompt::show(
-            title,
-            Some(msg),
-            None,
-            vec![
-                crate::prompt::Button::new(t!("Sil"), if permanent { crate::prompt::Kind::Danger } else { crate::prompt::Kind::Primary }, move |_, _, cx| {
-                    crate::status_center::delete(cx, paths.clone(), permanent);
-                    Ok(())
-                }),
-                crate::prompt::Button::cancel(),
-            ],
-            window,
-            cx,
-        );
+        continue_delete(self.tc_on, paths, permanent, ask, device, window, cx);
     }
 
     pub fn create_new(&mut self, folder: bool, window: &mut Window, cx: &mut Context<Self>) {

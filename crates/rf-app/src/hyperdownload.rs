@@ -17,6 +17,8 @@ pub const ID: &str = "hyperdownload";
 /// The message a second launch (`rustyfiles.exe --hd-follow=<gid>`, started by the add-on's browser host) sends to the running
 /// rustyfiles: show this download as a card of the Status Center.
 pub const FOLLOW_PREFIX: &str = "hd-follow:";
+/// The message a second launch (`rustyfiles.exe --hd-open=<path-or-magnet>`) sends to open a torrent/magnet interactively.
+pub const OPEN_PREFIX: &str = "hd-open:";
 
 /// The browser extension's ids: while it is loaded unpacked (from the key in its manifest), and as the Chrome Web Store's item
 /// (made 2026-12-05; the store signs it with a key of its own, which gives it another id). The host talks to these only.
@@ -44,7 +46,15 @@ pub fn register_host() {
 /// the rustyfiles that shows them.
 fn host_file(settings: &crate::settings::Settings, data: &Path, me: Option<&Path>) -> Value {
     let downloads = download_folder(settings).unwrap_or_else(|| data.to_path_buf());
-    json!({ "data": data, "downloads": downloads, "rustyfiles": me })
+    json!({
+        "data": data,
+        "downloads": downloads,
+        "rustyfiles": me,
+        // (a browser download waits until this rustyfiles has looked at it, and magnet links and .torrent files come here first:
+        // the folder, a file that is there already and the category are asked or decided in `follow` and `open_target`)
+        "askFirst": true,
+        "opensLinks": true,
+    })
 }
 
 /// Reads the current HTTP/HTTPS proxy config from the running daemon or `options.json`.
@@ -269,6 +279,93 @@ fn app_paths(_exe: &str) -> Vec<PathBuf> {
     Vec::new()
 }
 
+/// Brings an existing main window to the front, opening a new one in front when none is open (e.g. closed to background).
+fn ensure_main_window_in_front(cx: &mut gpui::App) {
+    if !crate::workspace::bring_forward_open_window(cx) {
+        let _ = crate::open_main_window_in_front(None, cx);
+    }
+}
+
+/// Whether rustyfiles comes to the front when a download starts.
+pub(crate) fn brings_to_front(_: &gpui::App) -> bool {
+    true
+}
+
+/// Shared activation/reveal helper for standalone HyperDownload popup windows.
+pub(crate) fn activate_popup_window(window: &mut gpui::Window) {
+    let hwnd = crate::look::window::hwnd_of(window);
+    rf_win::window::reveal_workspace(hwnd);
+    if hwnd == 0 || rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) == rf_win::switcher::activate::Outcome::Gone {
+        window.activate_window();
+    }
+}
+
+/// Returns the current foreground window HWND if it belongs to another process (e.g. the user's browser), or `0`.
+#[cfg(windows)]
+pub(crate) fn current_external_foreground_hwnd() -> isize {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+    }
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd == 0 {
+            return 0;
+        }
+        let mut fg_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut fg_pid);
+        if fg_pid == 0 || fg_pid == std::process::id() { 0 } else { hwnd }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn current_external_foreground_hwnd() -> isize {
+    0
+}
+
+/// Restores keyboard/foreground focus to a previously active external window (e.g. browser) when a standalone prompt closes.
+#[cfg(windows)]
+pub(crate) fn restore_foreground_hwnd(hwnd: isize) {
+    if hwnd == 0 || standalone_window_open() {
+        return;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsWindow(hwnd: isize) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+    }
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
+        // Only restore if this process still owns foreground (never yank focus if user Alt-Tabbed elsewhere).
+        let fg = GetForegroundWindow();
+        if fg != 0 {
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid != std::process::id() {
+                return;
+            }
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn restore_foreground_hwnd(_hwnd: isize) {}
+
+/// Reveals the window where the user expects HyperDownload activity: its own window when configured, otherwise a main window.
+pub(crate) fn reveal_downloads(cx: &mut gpui::App) {
+    if cx.global::<crate::settings::Settings>().hd_own_window {
+        crate::downloads_view::open_window(cx);
+    } else {
+        ensure_main_window_in_front(cx);
+    }
+}
+
 /// A torrent's start or end as a Windows notification (when `hd_torrent_notices` is on): Watch for a video while it downloads, Show
 /// in folder once it is done; a click on the notification itself does the same. The start and the end share one tag, so the end
 /// replaces the start. Called on the download's own thread; the notification is posted on a thread of its own (toast_post::show).
@@ -312,10 +409,70 @@ fn torrent_notice(gid: &str, title: &str, name: &str, watch: Option<(PathBuf, St
 #[cfg(not(windows))]
 fn torrent_notice(_gid: &str, _title: &str, _name: &str, _watch: Option<(PathBuf, String, usize)>, _done: Option<PathBuf>) {}
 
-/// Shows a download HyperDownload already has (one the browser extension handed it) as a card of the Status Center.
+/// Shows a download HyperDownload already has (handed over by the browser or magnet/torrent handler) as a card, into the
+/// Downloads folder, bringing the window to the front. If waiting for folder confirmation (`hdAwaitingDir`), opens the
+/// "Where to save?" dialog first.
 pub fn follow(gid: String, cx: &mut gpui::App) {
+    let bring = brings_to_front(cx);
+    follow_inner(gid, bring, cx);
+}
+
+/// Handles `rustyfiles.exe --hd-open=<path-or-magnet>` (optionally paired with `--hd-ref=<url>` encoded after `\t`)
+/// forwarded by HyperDownload's launcher when folder prompting or URL-category matching applies.
+pub fn open_target(raw: String, cx: &mut gpui::App) {
+    let (target, source_page) = match raw.split_once('\t') {
+        Some((t, r)) => (t.trim().to_string(), (!r.trim().is_empty()).then(|| r.trim().to_string())),
+        None => (raw.trim().to_string(), None),
+    };
+    if target.is_empty() {
+        return;
+    }
+    static RECENT_OPENS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, Instant>>> =
+        std::sync::LazyLock::new(Default::default);
+    {
+        let key = target.to_ascii_lowercase();
+        let now = Instant::now();
+        let mut map = RECENT_OPENS.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(10));
+        if map.get(&key).is_some_and(|t| now.duration_since(*t) < Duration::from_secs(2)) {
+            return;
+        }
+        map.insert(key, now);
+    }
     let dir = download_folder(cx.global::<crate::settings::Settings>()).unwrap_or_default();
-    download_source(Source::Follow(gid), dir, cx)
+    if target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) {
+        let mut cands: Vec<&str> = Vec::with_capacity(2);
+        if let Some(ref sp) = source_page {
+            cands.push(sp.as_str());
+        }
+        cands.push(target.as_str());
+        let cat_store = crate::hd_categories::load_arc();
+        let url_cat = cat_store.match_any_url(&cands).cloned();
+        let ask_enabled = cx.global::<crate::settings::Settings>().hd_ask_folder;
+        let auto_cat = url_cat.clone().or_else(|| {
+            if ask_enabled {
+                return None;
+            }
+            let dn = label_of(&target);
+            cat_store.match_keyword(&dn).map(|(c, _)| c.clone())
+        });
+        let cat_id = auto_cat.as_ref().map(|c| c.id.clone());
+        let chosen_dir = auto_cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
+        let ask_dir = ask_enabled && !url_cat.as_ref().is_some_and(|c| c.folder.is_some());
+        let skip_ask = !ask_enabled;
+        let bring = brings_to_front(cx);
+        if !ask_dir && bring {
+            reveal_downloads(cx);
+        }
+        download_source_with_options(Source::Link(target), None, cat_id, chosen_dir, ask_dir, skip_ask, cx);
+        return;
+    }
+    let path = PathBuf::from(target);
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent")) && path.is_file() {
+        download_torrent_with_ref(path, dir, source_page, cx);
+    } else {
+        crate::last_window::settle(cx, false);
+    }
 }
 
 /// GIDs currently followed by an active Status Center card so re-opening the same link never spawns duplicate cards
@@ -323,7 +480,6 @@ pub fn follow(gid: String, cx: &mut gpui::App) {
 static FOLLOWED_GIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-#[cfg(test)]
 fn is_following(gid: &str) -> bool {
     !gid.is_empty() && FOLLOWED_GIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(gid)
 }
@@ -358,6 +514,767 @@ impl Drop for FollowGuard {
             FOLLOWED_GIDS.lock().unwrap_or_else(|e| e.into_inner()).remove(&gid);
         }
     }
+}
+
+/// GIDs currently waiting on a cold-start folder/Recycle Bin prompt so duplicate clicks never stack dialogs.
+static ASKING_GIDS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn is_asking(gid: &str) -> bool {
+    !gid.is_empty() && ASKING_GIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(gid)
+}
+
+fn try_claim_asking(gid: &str) -> bool {
+    if gid.is_empty() {
+        return false;
+    }
+    ASKING_GIDS.lock().unwrap_or_else(|e| e.into_inner()).insert(gid.to_string())
+}
+
+fn release_asking(gid: &str) {
+    if !gid.is_empty() {
+        ASKING_GIDS.lock().unwrap_or_else(|e| e.into_inner()).remove(gid);
+    }
+}
+
+/// RAII guard so `ASKING_GIDS` can never leak if a prompt fails, a window closes, or Recycle Bin restore errors out.
+struct AskGuard(String);
+
+impl Drop for AskGuard {
+    fn drop(&mut self) {
+        release_asking(&self.0);
+    }
+}
+
+/// Polls `running()` briefly so a cold-starting HyperDownload daemon right after PC reboot doesn't cause
+/// `follow_inner()` to miss `hdAwaitingDir` or the Recycle Bin check.
+fn running_with_retry(tries: usize, delay: Duration) -> Option<Rpc> {
+    for i in 0..tries {
+        if let Some(r) = running() {
+            return Some(r);
+        }
+        if i + 1 < tries {
+            std::thread::sleep(delay);
+        }
+    }
+    None
+}
+
+fn remove_remote_gid(gid: String) {
+    if let Some(r) = running() {
+        let _ = r.call("aria2.remove", vec![json!(gid)]);
+        let _ = r.call("aria2.removeDownloadResult", vec![json!(gid)]);
+    }
+}
+
+fn strip_hdpart_suffix(p: &Path) -> PathBuf {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return p.to_path_buf();
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".hdpart") && name.len() > ".hdpart".len() {
+        let stripped = &name[..name.len() - ".hdpart".len()];
+        return p.parent().map(|dir| dir.join(stripped)).unwrap_or_else(|| PathBuf::from(stripped));
+    }
+    p.to_path_buf()
+}
+
+/// Returns `true` if any path in `paths` has a `.hdpart` filename (case-insensitive).
+pub(crate) fn has_hdpart_path(paths: &[PathBuf]) -> bool {
+    paths.iter().any(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".hdpart"))
+    })
+}
+
+/// Fast non-blocking check whether a live HyperDownload `rpc.json` exists (without pinging HTTP).
+pub(crate) fn daemon_likely_running() -> bool {
+    data_dir().is_some_and(|d| read_rpc(&d).is_some())
+}
+
+fn key_overlaps(a: &str, b: &str) -> bool {
+    !a.is_empty()
+        && !b.is_empty()
+        && (a == b
+            || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('\\'))
+            || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('\\')))
+}
+
+/// Returns `(gid, display_name, is_seeding)` for active/paused/waiting HTTP downloads and active/paused/seeding torrents
+/// in HyperDownload whose target file(s) overlap `paths`.
+pub(crate) fn matching_active_downloads_for_paths(paths: &[PathBuf]) -> Vec<(String, String, bool)> {
+    let hdpart_targets: std::collections::HashMap<String, String> = paths
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".hdpart"))
+        })
+        .map(|p| {
+            let stripped = strip_hdpart_suffix(p);
+            let name = stripped
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (norm_root_key(&stripped), name)
+        })
+        .collect();
+    let del_keys: Vec<String> = paths.iter().map(|p| norm_root_key(p)).filter(|k| !k.is_empty()).collect();
+    if hdpart_targets.is_empty() && del_keys.is_empty() {
+        return Vec::new();
+    }
+    let Some(r) = data_dir().and_then(|d| read_rpc(&d)) else {
+        return Vec::new();
+    };
+    let mut list = Vec::new();
+    for (m, params) in [("aria2.tellActive", vec![]), ("aria2.tellWaiting", vec![json!(0), json!(1000)]), ("aria2.tellStopped", vec![json!(0), json!(1000)])] {
+        if let Ok(Value::Array(arr)) = r.call(m, params) {
+            list.extend(arr);
+        }
+    }
+    let mut matches = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for v in list {
+        let status = v.get("status").and_then(Value::as_str).unwrap_or_default();
+        // (a torrent whose seeding was paused says "complete", and still holds its files)
+        if matches!(status, "complete" | "error" | "removed") && v.get("hdSeedPaused").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(gid) = v.get("gid").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if v.get("hdKind").and_then(Value::as_str) == Some("torrent") {
+            let is_seeding = v.get("hdSeeding").and_then(Value::as_bool) == Some(true)
+                || v.get("hdSeedPaused").and_then(Value::as_bool) == Some(true);
+            let dir_str = v.get("dir").and_then(Value::as_str).unwrap_or_default();
+            if dir_str.is_empty() {
+                continue;
+            }
+            let dir_path = PathBuf::from(dir_str);
+            let dir_key = norm_root_key(&dir_path);
+            let t_name = v
+                .get("hdTitle")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| v.pointer("/bittorrent/info/name").and_then(Value::as_str))
+                .unwrap_or(gid)
+                .to_string();
+            let raw_name = v.pointer("/bittorrent/info/name").and_then(Value::as_str).unwrap_or_default();
+            let maybe_overlaps_dir = del_keys.iter().any(|dk| key_overlaps(dk, &dir_key));
+            if !maybe_overlaps_dir {
+                continue;
+            }
+            let full = r.call("aria2.tellStatus", vec![json!(gid)]).ok();
+            let mut hit = false;
+            if let Some(arr) = full.as_ref().and_then(|fv| fv.get("files").and_then(Value::as_array)) {
+                let mut any_file_checked = false;
+                for f in arr {
+                    if f.get("selected").and_then(Value::as_str) == Some("false") {
+                        continue;
+                    }
+                    let Some(raw) = f.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let fp = Path::new(raw);
+                    let full_p = if fp.is_absolute() {
+                        fp.to_path_buf()
+                    } else {
+                        let mut p = dir_path.clone();
+                        let mut ok = true;
+                        for part in raw.split(['/', '\\']).filter(|s| !s.is_empty()) {
+                            match safe_filename_component(part) {
+                                Some(clean) => p.push(clean),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        p
+                    };
+                    any_file_checked = true;
+                    let fk = norm_root_key(&full_p);
+                    if del_keys.iter().any(|dk| key_overlaps(dk, &fk)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if !any_file_checked && !raw_name.is_empty() {
+                    let fk = norm_root_key(&dir_path.join(raw_name));
+                    hit = del_keys.iter().any(|dk| key_overlaps(dk, &fk));
+                }
+            } else if !raw_name.is_empty() {
+                let fk = norm_root_key(&dir_path.join(raw_name));
+                hit = del_keys.iter().any(|dk| key_overlaps(dk, &fk));
+            }
+            if hit && seen.insert(gid.to_string()) {
+                matches.push((gid.to_string(), t_name, is_seeding));
+            }
+            continue;
+        }
+        let Some(fpath) = v.pointer("/files/0/path").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let stripped = strip_hdpart_suffix(Path::new(fpath));
+        let key = norm_root_key(&stripped);
+        if let Some(fallback_name) = hdpart_targets.get(&key)
+            && seen.insert(gid.to_string())
+        {
+            let disp = stripped
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| {
+                    if !fallback_name.is_empty() {
+                        fallback_name.clone()
+                    } else {
+                        gid.to_string()
+                    }
+                });
+            matches.push((gid.to_string(), disp, false));
+        }
+    }
+    matches
+}
+
+/// Stops and removes the given HyperDownload GIDs (optionally deleting torrent files),
+/// polling briefly up to 1.5 s until the daemon drops them so Windows releases file handles.
+pub(crate) fn stop_and_remove_gids_mode(gids: &[String], delete_files: bool) {
+    if gids.is_empty() {
+        return;
+    }
+    let method = if delete_files { "hd.removeWithFiles" } else { "aria2.remove" };
+    if let Some(r) = running() {
+        for gid in gids {
+            let _ = r.call(method, vec![json!(gid)]);
+            let _ = r.call("aria2.removeDownloadResult", vec![json!(gid)]);
+        }
+        let until = Instant::now() + Duration::from_millis(1500);
+        for gid in gids {
+            while Instant::now() < until {
+                if r.call("aria2.tellStatus", vec![json!(gid)]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Stops and removes direct HTTP downloads, handling the race where a download finishes while the confirm dialog is open
+/// (including when Status Center already recorded it in `hd_history` and removed the GID) by also forgetting its
+/// history entry and moving the completed file to the Recycle Bin.
+/// Each item is `(gid, url, name)`.
+pub(crate) fn stop_and_remove_http_gids_with_hints(items: &[(String, String, String)]) {
+    if items.is_empty() {
+        return;
+    }
+    let rpc = running();
+    let mut completed_paths: Vec<PathBuf> = Vec::new();
+    let mut missing_hints: Vec<(&str, &str)> = Vec::new();
+    for (gid, url, name) in items {
+        let info = rpc.as_ref().and_then(|r| r.call("aria2.tellStatus", vec![json!(gid)]).ok());
+        if let Some(ref r) = rpc {
+            let _ = r.call("aria2.remove", vec![json!(gid)]);
+            let _ = r.call("aria2.removeDownloadResult", vec![json!(gid)]);
+        }
+        match info {
+            Some(v) => {
+                let was_complete = v.get("status").and_then(Value::as_str) == Some("complete");
+                let is_http = v.get("hdKind").and_then(Value::as_str) != Some("torrent");
+                if is_http
+                    && let Some(p) = v.pointer("/files/0/path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
+                {
+                    let is_final = !p.to_string_lossy().to_ascii_lowercase().ends_with(".hdpart");
+                    if was_complete || (is_final && p.is_file()) {
+                        completed_paths.push(p);
+                    }
+                }
+            }
+            None => {
+                if !url.is_empty() {
+                    missing_hints.push((url.as_str(), name.as_str()));
+                }
+            }
+        }
+    }
+    if !missing_hints.is_empty() {
+        let now = crate::hd_history::now_ms();
+        let hist = crate::hd_history::load();
+        for (url, name) in missing_hints {
+            // (by its address: a name alone may be another file's)
+            let matched = hist
+                .iter()
+                .filter(|e| !url.is_empty() && !e.torrent && now.saturating_sub(e.finished_ms) <= 180_000 && e.source == url)
+                .filter(|e| name.is_empty() || e.name.eq_ignore_ascii_case(name))
+                .max_by_key(|e| e.finished_ms);
+            if let Some(e) = matched
+                && !completed_paths.iter().any(|p| norm_root_key(p) == norm_root_key(&e.path))
+            {
+                completed_paths.push(e.path.clone());
+            }
+        }
+    }
+    if !completed_paths.is_empty() {
+        std::thread::sleep(Duration::from_millis(80));
+        for p in completed_paths {
+            crate::hd_history::forget(&p);
+            // (what the Recycle Bin does not take stays where it is)
+            if p.exists()
+                && let Err(e) = to_the_bin(&p)
+            {
+                log::warn!("{}: {e}", p.display());
+            }
+        }
+    } else {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Stops and removes the given HyperDownload GIDs, then briefly waits for HTTP workers to release `.hdpart` file handles.
+pub(crate) fn stop_and_remove_gids(gids: &[String]) {
+    stop_and_remove_gids_mode(gids, false);
+}
+
+/// What is to be deleted, with the resume data that lies beside an unfinished file: the bin gives back a download that can go on.
+fn with_resume_data(mut paths: Vec<PathBuf>, exists: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let beside: Vec<PathBuf> = paths
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hdpart")))
+        .map(|p| {
+            let mut name = p.clone().into_os_string();
+            name.push(".json");
+            PathBuf::from(name)
+        })
+        .filter(|p| !paths.contains(p) && exists(p))
+        .collect();
+    paths.extend(beside);
+    paths
+}
+
+/// Stops the downloads `gids`, whose files are about to be deleted: the paths left to delete, and the downloads to take off the list
+/// once those are gone ([`remove_once_gone`]). hyperdownload deletes the unfinished file of a web download it removes, for good, so
+/// one that is to go to the Recycle Bin is only paused first (which closes the file).
+pub(crate) fn stop_for_delete(gids: Vec<String>, paths: Vec<PathBuf>, permanent: bool) -> (Vec<PathBuf>, Vec<String>) {
+    let mut paused = Vec::new();
+    let mut remove = Vec::new();
+    match running().filter(|_| !permanent) {
+        Some(r) => {
+            for gid in gids {
+                let web = r.call("aria2.tellStatus", vec![json!(gid)]).is_ok_and(|v| v.get("hdKind").and_then(Value::as_str) != Some("torrent"));
+                if web {
+                    let _ = r.call("aria2.pause", vec![json!(gid)]);
+                    paused.push(gid);
+                } else {
+                    remove.push(gid);
+                }
+            }
+            let until = Instant::now() + Duration::from_secs(3);
+            for gid in &paused {
+                while Instant::now() < until && r.call("aria2.tellStatus", vec![json!(gid)]).is_ok_and(|v| v.get("status").and_then(Value::as_str) == Some("active")) {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+            if !paused.is_empty() {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        None => remove = gids,
+    }
+    stop_and_remove_gids(&remove);
+    // (what went with its download is not looked for again: the card said "cannot find the file")
+    let left = with_resume_data(paths, |p| p.exists()).into_iter().filter(|p| std::fs::symlink_metadata(p).is_ok()).collect();
+    (left, paused)
+}
+
+/// Takes the paused downloads off the list when their files are gone. While a file is still there (the bin did not take it, or the
+/// user said no) its download stays, paused.
+pub(crate) fn remove_once_gone(gids: Vec<String>, paths: Vec<PathBuf>, cx: &mut gpui::App) {
+    if gids.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        for _ in 0..1200 {
+            cx.background_executor().timer(Duration::from_millis(250)).await;
+            let look = paths.clone();
+            if cx.background_executor().spawn(async move { look.iter().all(|p| std::fs::symlink_metadata(p).is_err()) }).await {
+                cx.background_executor().spawn(async move { stop_and_remove_gids(&gids) }).await;
+                return;
+            }
+        }
+    })
+    .detach();
+}
+
+fn unpause_remote_gid(gid: String, dir: Option<PathBuf>) -> Result<(), String> {
+    let Some(r) = running() else {
+        return Err("hyperdownload is not running".into());
+    };
+    if let Some(d) = dir {
+        r.call("aria2.changeOption", vec![json!(gid), json!({ "dir": d.display().to_string() })])?;
+    }
+    r.call("aria2.unpause", vec![json!(gid)]).map(|_| ())
+}
+
+/// Moves a file to the Recycle Bin. What the quick way does not take (a drive that is not NTFS) goes through Windows, which asks
+/// before it deletes anything for good.
+fn to_the_bin(p: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // (hyperdownload's folder may be written with `/`, and the bin's record must name the place as Windows writes it)
+        let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+        let tracker = Arc::new(rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false))));
+        let left = rf_win::fastrecycle::recycle(std::slice::from_ref(&p), &tracker);
+        if !left.is_empty() {
+            rf_win::fileops::delete_tracked(&left, false, tracker).map_err(|e| format!("{e:#}"))?;
+        }
+        if std::fs::symlink_metadata(&p).is_err() { Ok(()) } else { Err("the Recycle Bin did not take it".into()) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p;
+        Err("no Recycle Bin".into())
+    }
+}
+
+/// "Replace existing": the old file goes to the Recycle Bin right before the download starts, when the download really goes to
+/// its place. When the bin does not take it, it stays and the new one gets a number.
+fn recycle_replaced(target: Option<PathBuf>, dir: &Path, filename: &str) {
+    let Some(p) = target else { return };
+    if let Some(clean) = safe_filename_component(filename)
+        && norm_root_key(&p) == norm_root_key(&dir.join(clean))
+        && let Err(e) = to_the_bin(&p)
+    {
+        log::warn!("{}: {e}", p.display());
+    }
+}
+
+fn follow_inner(gid: String, force_front: bool, cx: &mut gpui::App) {
+    if is_following(&gid) || is_asking(&gid) {
+        if force_front {
+            reveal_downloads(cx);
+        }
+        return;
+    }
+    if !try_claim_asking(&gid) {
+        return;
+    }
+    let ask_guard = Arc::new(AskGuard(gid.clone()));
+    let settings = cx.global::<crate::settings::Settings>();
+    let dir = download_folder(settings).unwrap_or_default();
+    let ask_enabled = settings.hd_ask_folder;
+    let recycle_pref = settings.hd_recycle_bin_action.clone();
+    let g_check = gid.clone();
+    let check_dir = dir.clone();
+    cx.spawn(async move |cx| {
+        let info = cx
+            .background_executor()
+            .spawn(async move {
+                let r = running_with_retry(5, Duration::from_millis(300))?;
+                let mut v = r.call("aria2.tellStatus", vec![json!(g_check)]).ok()?;
+                let awaiting = v.get("hdAwaitingDir").and_then(Value::as_bool) == Some(true);
+                let is_torrent = v.get("hdKind").and_then(Value::as_str) == Some("torrent");
+                let num_u64 = |val: &Value, k: &str| val.get(k).and_then(|x| x.as_str().and_then(|s| s.parse::<u64>().ok()).or_else(|| x.as_u64())).unwrap_or(0);
+                let initial_path_name = v
+                    .pointer("/files/0/path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()));
+                let initial_total = num_u64(&v, "totalLength");
+                let looks_opaque = initial_path_name
+                    .as_deref()
+                    .is_none_or(|n| n.is_empty() || !n.rsplit_once('.').is_some_and(|(_, ext)| !ext.is_empty() && ext.len() <= 10));
+                if awaiting && !is_torrent && (looks_opaque || initial_total == 0)
+                    && let Ok(probed) = r.call("hd.probe", vec![json!(g_check)])
+                {
+                    v = probed;
+                }
+                let real_dir = v.get("dir").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| check_dir.clone());
+                let primary_url = v.pointer("/files/0/uris/0/uri").and_then(Value::as_str).unwrap_or_default().to_string();
+                let hd_fallback = v.get("hdFallbackUri").and_then(Value::as_str).unwrap_or_default().to_string();
+                let hd_referer = v.get("hdReferer").and_then(Value::as_str).unwrap_or_default().to_string();
+                let name = if is_torrent {
+                    v.get("hdTitle")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| v.pointer("/bittorrent/info/name").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    v.pointer("/files/0/path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .and_then(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .or_else(|| (!primary_url.is_empty()).then(|| label_of(&primary_url)))
+                        .unwrap_or_default()
+                };
+                // Match URL/site category rules across primary URL, fallback redirect URL, and referer (works for CDN redirects and magnets/torrents; never matches file extensions for URLs).
+                let url_cands: Vec<&str> = [primary_url.as_str(), hd_fallback.as_str(), hd_referer.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let cat_store = crate::hd_categories::load_arc();
+                let url_hit = if !url_cands.is_empty() {
+                    cat_store.match_any_url_with_reason(&url_cands).map(|(c, r)| (c.clone(), r))
+                } else {
+                    None
+                };
+                let url_cat = url_hit.as_ref().map(|(c, _)| c.clone());
+                let url_reason = url_hit.map(|(_, r)| r);
+                // Check disk conflict BEFORE Recycle Bin so a file that exists both on disk and in the Recycle Bin never double-prompts.
+                let disk_dir = url_cat.as_ref().and_then(|c| c.folder.as_deref()).unwrap_or(&real_dir);
+                let has_disk_conflict = !is_torrent
+                    && !name.is_empty()
+                    && (existing_file_conflict(disk_dir, &name).is_some() || existing_active_download_conflict(disk_dir, &name).is_some());
+                // Check Recycle Bin for browser direct downloads (using direct $I records so hidden Explorer extensions
+                // never break matching, checking both the URL-matched category folder and real_dir, and requiring .hdpart.json for .hdpart).
+                #[cfg(windows)]
+                let bin_hit = if !has_disk_conflict && recycle_pref != "redownload" && !is_torrent && !name.is_empty() && !name.contains("://") && name != "magnet" {
+                    let mut check_dirs = Vec::new();
+                    if let Some(folder) = url_cat.as_ref().and_then(|c| c.folder.clone()) {
+                        check_dirs.push(folder);
+                    }
+                    check_dirs.push(real_dir.clone());
+                    let items = list_recycle_bin_items();
+                    find_in_recycle_bin_dirs(&items, &name, &check_dirs, true)
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let bin_hit: Option<()> = {
+                    let _ = (&recycle_pref, has_disk_conflict);
+                    None
+                };
+                Some((awaiting, name, real_dir, url_cat, url_reason, bin_hit))
+            })
+            .await;
+        let Some((awaiting, name, real_dir, url_cat, url_reason, bin_hit)) = info else {
+            drop(ask_guard);
+            let _ = cx.update(|cx| {
+                if force_front {
+                    reveal_downloads(cx);
+                }
+                download_source(Source::Follow(gid), dir, cx);
+            });
+            return;
+        };
+        let open_folder_or_follow = move |gid: String, name: String, dir: PathBuf, awaiting: bool, ask_enabled: bool, force_front: bool, url_cat: Option<crate::hd_categories::Category>, url_reason: Option<String>, guard: Arc<AskGuard>, cx: &mut gpui::App| {
+            // URLs matching a category URL/site rule that HAS a save folder, OR any category (URL, keyword, or extension)
+            // with `auto_save == true`, skip the save-location dialog while still running duplicate/Recycle-Bin/disk checks.
+            let url_cat = url_cat.or_else(|| {
+                let store = crate::hd_categories::load_arc();
+                let cand = store
+                    .match_keyword(&name)
+                    .map(|(c, _)| c.clone())
+                    .or_else(|| store.match_extension(&name).cloned());
+                cand.filter(|c| c.auto_save)
+            });
+            let auto_skip_for_url = url_cat.as_ref().is_some_and(|c| c.folder.is_some() || c.auto_save);
+            if !awaiting || !ask_enabled || auto_skip_for_url {
+                let g_proceed = gid.clone();
+                let auto_cat = url_cat.clone().or_else(|| {
+                    if ask_enabled {
+                        return None;
+                    }
+                    let store = crate::hd_categories::load_arc();
+                    store.match_keyword(&name).map(|(c, _)| c.clone())
+                });
+                let target_cat_id = auto_cat.as_ref().map(|c| c.id.clone());
+                let override_dir = auto_cat.as_ref().and_then(|c| c.folder.clone());
+                let dir_for_proceed = override_dir.clone().unwrap_or_else(|| dir.clone());
+                let name_for_proceed = name.clone();
+                let guard_proceed = guard.clone();
+                let guard_cancel = guard;
+                let g_cancel = gid;
+                let on_proceed = move |replace_path: Option<PathBuf>, cx: &mut gpui::App| {
+                    let g2 = g_proceed.clone();
+                    let d2 = dir_for_proceed.clone();
+                    let g_ui = g_proceed.clone();
+                    let d_ui = dir_for_proceed.clone();
+                    let fname = name_for_proceed.clone();
+                    let c_bg = target_cat_id.clone();
+                    let c_ui = target_cat_id.clone();
+                    let o_dir = override_dir.clone();
+                    let _g = guard_proceed.clone();
+                    if awaiting {
+                        cx.spawn(async move |cx| {
+                            let _g = _g;
+                            cx.background_executor()
+                                .spawn(async move {
+                                    recycle_replaced(replace_path, &d2, &fname);
+                                    if let Some(ref cid) = c_bg {
+                                        crate::hd_categories::assign_gid(&g2, Some(cid));
+                                    }
+                                    let _ = unpause_remote_gid(g2, o_dir);
+                                })
+                                .await;
+                            let _ = cx.update(|cx| {
+                                if force_front {
+                                    reveal_downloads(cx);
+                                }
+                                download_source_with_hash_and_category(Source::Follow(g_ui), None, c_ui, d_ui, cx);
+                            });
+                        })
+                        .detach();
+                    } else {
+                        if let Some(ref cid) = c_bg {
+                            let g_cat = g_ui.clone();
+                            let cid_c = cid.clone();
+                            cx.background_executor().spawn(async move { crate::hd_categories::assign_gid(&g_cat, Some(&cid_c)) }).detach();
+                        }
+                        drop(_g);
+                        if force_front {
+                            reveal_downloads(cx);
+                        }
+                        download_source_with_hash_and_category(Source::Follow(g_ui), None, c_ui, d_ui, cx);
+                    }
+                };
+                if awaiting {
+                    let check_dir = url_cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or_else(|| dir.clone());
+                    check_existing_file_then(
+                        &check_dir,
+                        &name,
+                        on_proceed,
+                        move |cx| {
+                            let _g = guard_cancel.clone();
+                            let g = g_cancel.clone();
+                            cx.background_executor().spawn(async move { remove_remote_gid(g) }).detach();
+                            cx.defer(|cx| crate::last_window::settle(cx, false));
+                        },
+                        cx,
+                    );
+                } else {
+                    on_proceed(None, cx);
+                }
+                return;
+            }
+            let g_cancel = gid.clone();
+            let guard_cancel = guard.clone();
+            let fname = name.clone();
+            ask_exists_then_folder(
+                name.clone(),
+                name,
+                dir,
+                url_cat.map(|c| c.id),
+                url_reason,
+                std::rc::Rc::new(move |chosen, category, replace, cx| {
+                    let (guard, gid, fname) = (guard.clone(), gid.clone(), fname.clone());
+                    cx.spawn(async move |cx| {
+                        let _guard = guard;
+                        let (g, dir, cat) = (gid.clone(), chosen.clone(), category.clone());
+                        let started = cx
+                            .background_executor()
+                            .spawn(async move {
+                                recycle_replaced(replace, &dir, &fname);
+                                if let Some(ref id) = cat {
+                                    crate::hd_categories::assign_gid(&g, Some(id));
+                                }
+                                unpause_remote_gid(g, Some(dir))
+                            })
+                            .await;
+                        if let Err(e) = started {
+                            log::warn!("unpause_remote_gid failed: {e}");
+                        }
+                        let _ = cx.update(|cx| {
+                            if force_front {
+                                reveal_downloads(cx);
+                            }
+                            download_source_with_hash_and_category(Source::Follow(gid), None, category, chosen, cx);
+                        });
+                    })
+                    .detach();
+                }),
+                std::rc::Rc::new(move |cx| {
+                    let _guard = guard_cancel.clone();
+                    let g = g_cancel.clone();
+                    cx.background_executor().spawn(async move { remove_remote_gid(g) }).detach();
+                    cx.defer(|cx| crate::last_window::settle(cx, false));
+                }),
+                cx,
+            );
+        };
+        #[cfg(windows)]
+        if let Some(item) = bin_hit {
+            let is_part = item.name.to_ascii_lowercase().ends_with(".hdpart");
+            let paused_for_bin = !awaiting;
+            let g_pause = gid.clone();
+            if paused_for_bin {
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Some(r) = running() {
+                            let _ = r.call("aria2.pause", vec![json!(g_pause)]);
+                        }
+                    })
+                    .await;
+            }
+            let effective_awaiting = awaiting || paused_for_bin;
+            let (g_restore, g_fresh, g_cancel) = (gid.clone(), gid.clone(), gid.clone());
+            let (d_restore, d_fresh) = (real_dir.clone(), real_dir);
+            let n_fresh = name;
+            let guard_restore = ask_guard.clone();
+            let guard_fresh = ask_guard.clone();
+            let guard_cancel = ask_guard.clone();
+            let part = item.clone();
+            let url_cat_fresh = url_cat.clone();
+            let url_reason_fresh = url_reason.clone();
+            let _ = cx.update(|cx| {
+                prompt_recycle_bin_match(
+                    item,
+                    is_part,
+                    move |cx| {
+                        if is_part {
+                            let g = g_restore.clone();
+                            let d = d_restore.clone();
+                            let guard_r = guard_restore.clone();
+                            let part = part.clone();
+                            cx.spawn(async move |cx| {
+                                let _g = guard_r;
+                                let g_un = g.clone();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        go_on_with_restored(&g_un, &part);
+                                    })
+                                    .await;
+                                let _ = cx.update(|cx| {
+                                    if force_front {
+                                        reveal_downloads(cx);
+                                    }
+                                    download_source(Source::Follow(g), d, cx);
+                                });
+                            })
+                            .detach();
+                        } else {
+                            let _g = guard_restore.clone();
+                            let g = g_restore.clone();
+                            cx.background_executor().spawn(async move { remove_remote_gid(g) }).detach();
+                            cx.defer(|cx| crate::last_window::settle(cx, false));
+                        }
+                    },
+                    move |cx| {
+                        open_folder_or_follow(g_fresh.clone(), n_fresh.clone(), d_fresh.clone(), effective_awaiting, ask_enabled, force_front, url_cat_fresh.clone(), url_reason_fresh.clone(), guard_fresh.clone(), cx);
+                    },
+                    move |cx| {
+                        let _g = guard_cancel.clone();
+                        let g = g_cancel.clone();
+                        cx.background_executor().spawn(async move { remove_remote_gid(g) }).detach();
+                        cx.defer(|cx| crate::last_window::settle(cx, false));
+                    },
+                    cx,
+                );
+            });
+            return;
+        }
+        let _ = cx.update(|cx| {
+            open_folder_or_follow(gid, name, real_dir, awaiting, ask_enabled, force_front, url_cat, url_reason, ask_guard, cx);
+        });
+    })
+    .detach();
 }
 
 /// The speed limits, slow mode with its schedule, and the queue's size. hyperdownload keeps them (its own page and the browsers' popup
@@ -608,27 +1525,6 @@ pub fn is_extractable_archive(path: &Path) -> bool {
     matches!(ext.as_str(), "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "tgz" | "tbz2" | "txz")
 }
 
-/// Moves a file to the Recycle Bin. What the quick way does not take (a drive that is not NTFS) goes through Windows, which asks
-/// before it deletes anything for good.
-fn to_the_bin(p: &Path) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        // (hyperdownload's folder may be written with `/`, and the bin's record must name the place as Windows writes it)
-        let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
-        let tracker = Arc::new(rf_win::fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(std::sync::atomic::AtomicBool::new(false))));
-        let left = rf_win::fastrecycle::recycle(std::slice::from_ref(&p), &tracker);
-        if !left.is_empty() {
-            rf_win::fileops::delete_tracked(&left, false, tracker).map_err(|e| format!("{e:#}"))?;
-        }
-        if std::fs::symlink_metadata(&p).is_err() { Ok(()) } else { Err("the Recycle Bin did not take it".into()) }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = p;
-        Err("no Recycle Bin".into())
-    }
-}
-
 /// Extracts `path` in the background when effective auto-extract is enabled for `category_id`.
 /// Never recycles files belonging to a torrent (even if `recycle_after` is true).
 pub fn maybe_auto_extract(path: PathBuf, is_torrent: bool, category_id: Option<String>, cx: &mut gpui::App) {
@@ -684,6 +1580,598 @@ pub fn maybe_auto_extract(path: PathBuf, is_torrent: bool, category_id: Option<S
             }
         })
         .detach();
+}
+
+/// Opens a "Where to save?" dialog with category/tag selection, live save path, Save here, Choose a folder…, Cancel, and a "Don't ask again" checkbox.
+pub fn ask_save_folder(
+    label: String,
+    default_dir: PathBuf,
+    on_save: impl Fn(PathBuf, Option<String>, &mut gpui::App) + 'static,
+    on_cancel: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    ask_save_folder_with_category(label, default_dir, None, on_save, on_cancel, cx);
+}
+
+/// Same as [`ask_save_folder`], with an optional pre-selected category.
+pub fn ask_save_folder_with_category(
+    label: String,
+    default_dir: PathBuf,
+    initial_category: Option<String>,
+    on_save: impl Fn(PathBuf, Option<String>, &mut gpui::App) + 'static,
+    on_cancel: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    ask_save_folder_inner(label, default_dir, initial_category, None, std::rc::Rc::new(on_save), std::rc::Rc::new(on_cancel), cx);
+}
+
+struct SaveDownloadForm {
+    label: String,
+    default_dir: PathBuf,
+    current_dir: PathBuf,
+    /// The free space where it would be saved, once looked up.
+    free: (PathBuf, Option<u64>),
+    categories: Vec<crate::hd_categories::Category>,
+    selected_cat: Option<String>,
+    auto_reason: Option<gpui::SharedString>,
+    dont_ask: bool,
+    focus: gpui::FocusHandle,
+}
+
+/// The category, why it was chosen, and the folder "Save download to..." opens with.
+fn save_dialog_start(
+    store: &crate::hd_categories::Store,
+    label: &str,
+    default_dir: &Path,
+    initial_category: Option<String>,
+    auto_reason: Option<String>,
+) -> (Option<String>, Option<String>, PathBuf) {
+    let (category, reason) = if let Some(id) = initial_category.filter(|id| store.find(id).is_some()) {
+        (Some(id), auto_reason)
+    } else if let Some((cat, kw)) = store.match_keyword(label) {
+        (Some(cat.id.clone()), Some(kw))
+    } else if let Some((cat, ext)) = store.match_extension_with_reason(label) {
+        (Some(cat.id.clone()), Some(ext))
+    } else if let Some(last_id) = store.last_category.as_deref().filter(|id| store.find(id).is_some()) {
+        (Some(last_id.to_string()), Some(crate::t!("Son kullanılan").to_string()))
+    } else {
+        (None, None)
+    };
+    let dir = category.as_deref().and_then(|id| store.find(id)).and_then(|c| c.folder.clone()).unwrap_or_else(|| default_dir.to_path_buf());
+    (category, reason, dir)
+}
+
+/// "The file already exists" for the folder the dialog opens with, then "Save download to...". The first question is not asked
+/// again for that folder; another folder that is chosen is looked at too. `label` is what the dialog shows, `name` the file looked
+/// for (empty: not known). `on_go`: the folder, the category, the file to replace.
+fn ask_exists_then_folder(
+    label: String,
+    name: String,
+    default_dir: PathBuf,
+    initial_category: Option<String>,
+    auto_reason: Option<String>,
+    on_go: std::rc::Rc<dyn Fn(PathBuf, Option<String>, Option<PathBuf>, &mut gpui::App)>,
+    on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    cx: &mut gpui::App,
+) {
+    let first = save_dialog_start(&crate::hd_categories::load_arc(), &label, &default_dir, initial_category.clone(), None).2;
+    let cancel_first = on_cancel.clone();
+    let (first_dir, first_name) = (first.clone(), name.clone());
+    check_existing_file_then(
+        &first_dir,
+        &first_name,
+        move |replace, cx| {
+            let (first, name, on_go, cancel) = (first.clone(), name.clone(), on_go.clone(), on_cancel.clone());
+            ask_save_folder_inner(
+                label.clone(),
+                default_dir.clone(),
+                initial_category.clone(),
+                auto_reason.clone(),
+                std::rc::Rc::new(move |chosen, category, cx| {
+                    if norm_root_key(&chosen) == norm_root_key(&first) {
+                        on_go(chosen, category, replace.clone(), cx);
+                        return;
+                    }
+                    let (go, cancel, dir) = (on_go.clone(), cancel.clone(), chosen.clone());
+                    check_existing_file_then(&chosen, &name, move |replace, cx| go(dir.clone(), category.clone(), replace, cx), move |cx| cancel(cx), cx);
+                }),
+                on_cancel.clone(),
+                cx,
+            );
+        },
+        move |cx| cancel_first(cx),
+        cx,
+    );
+}
+
+impl SaveDownloadForm {
+    fn new(
+        label: String,
+        default_dir: PathBuf,
+        initial_category: Option<String>,
+        auto_reason: Option<String>,
+        cx: &mut gpui::Context<Self>,
+    ) -> Self {
+        let store = crate::hd_categories::load_arc();
+        let (selected_cat, auto_reason, current_dir) = save_dialog_start(&store, &label, &default_dir, initial_category, auto_reason);
+        let categories = store.categories.clone();
+        Self { label, default_dir, current_dir, free: (PathBuf::new(), None), categories, selected_cat, auto_reason: auto_reason.map(Into::into), dont_ask: false, focus: cx.focus_handle() }
+    }
+
+    /// The free space of the folder shown. Looked up in the background: a category's folder may be on a share that is asleep.
+    fn free_bytes(&mut self, cx: &mut gpui::Context<Self>) -> Option<u64> {
+        if self.free.0 != self.current_dir {
+            self.free = (self.current_dir.clone(), None);
+            let dir = self.current_dir.clone();
+            cx.spawn(async move |this, cx| {
+                let look = dir.clone();
+                let free = cx.background_executor().spawn(async move { free_disk_space(&look) }).await;
+                let _ = this.update(cx, |form, cx| {
+                    if form.free.0 == dir {
+                        form.free.1 = free;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        self.free.1
+    }
+}
+
+impl gpui::Render for SaveDownloadForm {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use rf_ui::IconName as L;
+        use rf_ui::{Icon, h_flex, v_flex};
+        use rf_ui::FluentBuilder as _;
+        use gpui::*;
+
+        let p = crate::theme::Palette::for_window(window);
+        let sel_cat = self.selected_cat.as_deref().and_then(|id| self.categories.iter().find(|c| c.id == id));
+        let folder_tint = sel_cat
+            .filter(|c| c.folder.is_some())
+            .map(|c| crate::hd_categories::color_hsla(c.color))
+            .unwrap_or(p.text_secondary);
+        let hover = p.hover;
+        let on_dont = self.dont_ask;
+        v_flex()
+            .gap_3()
+            .track_focus(&self.focus)
+            .when(!self.label.is_empty(), |d| {
+                d.child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(p.text).child(self.label.clone()))
+            })
+            .when(!self.categories.is_empty(), |d| {
+                let none_on = self.selected_cat.is_none();
+                let mut bar = h_flex()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .id("save-cat-none")
+                            .h(px(24.))
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if none_on { p.accent.opacity(0.65) } else { p.divider })
+                            .bg(if none_on { p.accent.opacity(0.14) } else { transparent_black() })
+                            .text_xs()
+                            .text_color(if none_on { p.accent } else { p.text_secondary })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .child(crate::t!("Yok"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.selected_cat = None;
+                                this.auto_reason = None;
+                                this.current_dir = this.default_dir.clone();
+                                window.focus(&this.focus, cx);
+                                cx.notify();
+                            })),
+                    );
+                for (ci, cat) in self.categories.iter().enumerate() {
+                    let active = self.selected_cat.as_deref() == Some(cat.id.as_str());
+                    let c_hsla = crate::hd_categories::color_hsla(cat.color);
+                    let id = cat.id.clone();
+                    let folder = cat.folder.clone();
+                    let tip_text = folder.as_ref().map(|f| f.display().to_string());
+                    let chip = h_flex()
+                        .id(("save-cat", ci))
+                        .h(px(24.))
+                        .px_2p5()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if active { c_hsla.opacity(0.8) } else { c_hsla.opacity(0.32) })
+                        .bg(if active { c_hsla.opacity(0.22) } else { c_hsla.opacity(0.07) })
+                        .text_xs()
+                        .text_color(if active { c_hsla } else { p.text_secondary })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(c_hsla.opacity(0.18)))
+                        .when_some(tip_text, |el, tip| {
+                            el.tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
+                        })
+                        .child(div().size(px(8.)).rounded_full().bg(c_hsla).flex_shrink_0())
+                        .child(cat.name.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.selected_cat = Some(id.clone());
+                            this.auto_reason = None;
+                            this.current_dir = folder.clone().unwrap_or_else(|| this.default_dir.clone());
+                            window.focus(&this.focus, cx);
+                            cx.notify();
+                        }));
+                    bar = bar.child(chip);
+                }
+                d.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(div().text_xs().text_color(p.text_secondary).child(crate::t!("Kategori")))
+                                .when_some(self.auto_reason.clone(), |el, reason| {
+                                    el.child(
+                                        div()
+                                            .h(px(20.))
+                                            .px_2()
+                                            .flex()
+                                            .items_center()
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(p.accent.opacity(0.45))
+                                            .bg(p.accent.opacity(0.10))
+                                            .text_xs()
+                                            .text_color(p.accent)
+                                            .child(crate::t!("Otomatik: {rule}").replace("{rule}", &reason)),
+                                    )
+                                }),
+                        )
+                        .child(bar),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.text_secondary).child(crate::t!("Kaydetme konumu:")))
+                    .child(
+                        h_flex()
+                            .px_2p5()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .rounded(crate::theme::RADIUS_SM)
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.content_bg)
+                            .child(Icon::new(L::Folder).size(px(14.)).text_color(folder_tint))
+                            .child(div().flex_1().min_w_0().text_xs().text_color(p.text).child(self.current_dir.display().to_string()))
+                            .when_some(self.free_bytes(cx), |el, free| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .child(crate::t!("Boş: {size}").replace("{size}", &rf_core::format::size(free))),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .id("save-dont-ask")
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(crate::theme::RADIUS_SM)
+                    .border_1()
+                    .border_color(p.border)
+                    .bg(p.content_bg)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(p.hover))
+                    .child(
+                        div()
+                            .size(px(16.))
+                            .flex_shrink_0()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if on_dont { p.accent } else { p.border })
+                            .when(on_dont, |d| {
+                                d.bg(p.accent).flex().items_center().justify_center().child(
+                                    Icon::new(L::Check).size(px(12.)).text_color(p.accent_text),
+                                )
+                            }),
+                    )
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(crate::t!("Bir daha sorma (her zaman varsayılan klasörü kullan)")))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dont_ask = !this.dont_ask;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    })),
+            )
+    }
+}
+
+static STANDALONE_WINDOWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a standalone HyperDownload prompt window (such as "Save download to…") is currently open.
+pub fn standalone_window_open() -> bool {
+    STANDALONE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+struct StandaloneWindowGuard;
+
+impl StandaloneWindowGuard {
+    fn new() -> Self {
+        STANDALONE_WINDOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for StandaloneWindowGuard {
+    fn drop(&mut self) {
+        STANDALONE_WINDOWS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct SaveDownloadWindow {
+    form: gpui::Entity<SaveDownloadForm>,
+    on_save: std::rc::Rc<dyn Fn(PathBuf, Option<String>, &mut gpui::App)>,
+    on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    answered: std::rc::Rc<std::cell::Cell<bool>>,
+    prev_fg: isize,
+    guard: Option<StandaloneWindowGuard>,
+    glass: crate::glass_watch::WindowGlass,
+    focus: gpui::FocusHandle,
+}
+
+impl SaveDownloadWindow {
+    fn apply_pref(dont_ask: bool, cx: &mut gpui::App) {
+        if dont_ask {
+            crate::settings::update(cx, |s| s.hd_ask_folder = false);
+        }
+    }
+
+    fn finish_focus(confirmed: bool, prev_fg: isize, cx: &mut gpui::App) {
+        let bring = confirmed && brings_to_front(cx);
+        if bring {
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(Duration::from_millis(60)).await;
+                let _ = cx.update(|cx| {
+                    if !standalone_window_open() {
+                        reveal_downloads(cx);
+                    }
+                });
+            })
+            .detach();
+        } else if prev_fg != 0 && !standalone_window_open() {
+            restore_foreground_hwnd(prev_fg);
+        }
+    }
+
+    fn save_here(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if !self.answered.replace(true) {
+            let (dir, cat, dont) = self.form.read_with(cx, |f, _| (f.current_dir.clone(), f.selected_cat.clone(), f.dont_ask));
+            let last_cat = cat.clone();
+            cx.background_executor().spawn(async move { crate::hd_categories::remember_last_category(last_cat.as_deref()) }).detach();
+            Self::apply_pref(dont, cx);
+            (self.on_save)(dir, cat, cx);
+        }
+        let prev_fg = self.prev_fg;
+        let _ = self.guard.take();
+        window.remove_window();
+        Self::finish_focus(true, prev_fg, cx);
+    }
+
+    fn pick_folder(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        // Keep the dialog open while Browse is active so the user can review or cancel after picking.
+        let weak = cx.entity().downgrade();
+        let (tx, rx) = futures::channel::oneshot::channel::<Option<PathBuf>>();
+        rf_win::sta::run(move |owner| {
+            let _ = tx.send(rf_win::dialogs::pick(owner, crate::t!("İndirmenin kaydedileceği klasörü seçin"), rf_win::dialogs::Pick::Folder));
+        });
+        window
+            .spawn(cx, async move |cx| {
+                if let Ok(Some(picked)) = rx.await {
+                    let _ = cx.update(|_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.form.update(cx, |f, cx| {
+                                f.current_dir = picked;
+                                cx.notify();
+                            });
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .detach();
+    }
+
+    fn cancel(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if !self.answered.replace(true) {
+            (self.on_cancel)(cx);
+        }
+        let prev_fg = self.prev_fg;
+        let _ = self.guard.take();
+        window.remove_window();
+        if prev_fg != 0 && !standalone_window_open() {
+            restore_foreground_hwnd(prev_fg);
+        }
+        cx.defer(|cx| crate::last_window::settle(cx, false));
+    }
+}
+
+impl gpui::Render for SaveDownloadWindow {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use rf_ui::{h_flex, v_flex};
+        use rf_ui::FluentBuilder as _;
+        use gpui::*;
+
+        let p = crate::theme::Palette::for_window(window);
+        self.glass.sync(
+            crate::theme::window_glass(),
+            p.dark,
+            crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+            window,
+            cx,
+            |w: &mut SaveDownloadWindow| &mut w.glass,
+        );
+        let normal_hover = p.dialog_button_hover();
+        let normal_pressed = p.dialog_button_pressed();
+        let btn = |id: &'static str, label: &'static str, primary: bool| {
+            div()
+                .id(id)
+                .min_w(px(96.))
+                .h(px(32.))
+                .px_4()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(crate::theme::RADIUS_SM)
+                .text_sm()
+                .cursor_pointer()
+                .when(primary, |d| {
+                    d.bg(p.accent)
+                        .text_color(p.accent_text)
+                        .border_2()
+                        .border_color(transparent_black())
+                        .hover(|s| p.dialog_primary_hover(s))
+                        .active(|s| s.bg(p.dialog_colored_button(p.accent, true)))
+                })
+                .when(!primary, |d| {
+                    d.bg(p.hover)
+                        .text_color(p.text)
+                        .border_1()
+                        .border_color(p.border)
+                        .hover(move |s| s.bg(normal_hover))
+                        .active(move |s| s.bg(normal_pressed))
+                })
+                .child(label)
+        };
+        v_flex()
+            .size_full()
+            .bg(p.content_bg)
+            .text_color(p.text)
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "escape" => {
+                    cx.stop_propagation();
+                    this.cancel(window, cx);
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    this.save_here(window, cx);
+                }
+                _ => {}
+            }))
+            .child(
+                p.title_bar(
+                    crate::theme::TITLEBAR_H,
+                    h_flex().gap_2().items_center().text_xs().text_color(p.text_secondary).child("hyperdownload").into_any_element(),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_5()
+                    .gap_4()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(crate::t!("İndirmeyi şuraya kaydet…")))
+                    .child(div().id("save-dlg-scroll").flex_1().min_h_0().overflow_y_scroll().child(self.form.clone()))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(btn("save-dlg-here", crate::t!("Buraya kaydet"), true).on_click(cx.listener(|this, _, window, cx| this.save_here(window, cx))))
+                            .child(btn("save-dlg-pick", crate::t!("Klasör seç…"), false).on_click(cx.listener(|this, _, window, cx| this.pick_folder(window, cx))))
+                            .child(btn("save-dlg-cancel", crate::t!("İptal"), false).on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)))),
+                    ),
+            )
+    }
+}
+
+fn ask_save_folder_inner(
+    label: String,
+    default_dir: PathBuf,
+    initial_category: Option<String>,
+    auto_reason: Option<String>,
+    on_save: std::rc::Rc<dyn Fn(PathBuf, Option<String>, &mut gpui::App)>,
+    on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    cx: &mut gpui::App,
+) {
+    use gpui::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let prev_fg = current_external_foreground_hwnd();
+    let answered = Rc::new(Cell::new(false));
+    let cancel_close = on_cancel.clone();
+    let cancel_err = on_cancel.clone();
+    let ans_close = answered.clone();
+    let ans_err = answered.clone();
+    let guard = StandaloneWindowGuard::new();
+    let bounds = WindowBounds::centered(None, size(px(540.), px(420.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(460.), px(320.))),
+        is_resizable: false,
+        focus: true,
+        show: true,
+        window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+        ..rf_ui::title_bar::window_options()
+    };
+    let opened = cx.open_window(options, move |window, cx| {
+        window.set_window_title("hyperdownload");
+        crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        window.on_window_should_close(cx, move |_, cx| {
+            if !ans_close.replace(true) {
+                cancel_close(cx);
+            }
+            if prev_fg != 0 {
+                cx.defer(move |cx| {
+                    if !standalone_window_open() {
+                        restore_foreground_hwnd(prev_fg);
+                    }
+                    crate::last_window::settle(cx, false);
+                });
+            }
+            true
+        });
+        let form = cx.new(|cx| SaveDownloadForm::new(label, default_dir, initial_category, auto_reason, cx));
+        let focus = form.read(cx).focus.clone();
+        window.focus(&focus, cx);
+        cx.new(|cx| SaveDownloadWindow {
+            form,
+            on_save,
+            on_cancel,
+            answered,
+            prev_fg,
+            guard: Some(guard),
+            glass: Default::default(),
+            focus: cx.focus_handle(),
+        })
+    });
+    cx.spawn(async move |cx| match opened.await {
+        Ok(handle) => {
+            let _ = cx.update(|cx| {
+                let _ = handle.update(cx, |_, window, _| activate_popup_window(window));
+            });
+        }
+        Err(e) => {
+            log::warn!("save download window: {e:#}");
+            let _ = cx.update(|cx| {
+                if !ans_err.replace(true) {
+                    cancel_err(cx);
+                }
+            });
+        }
+    })
+    .detach();
 }
 
 /// Where the browsers' downloads go: the folder chosen in Settings › Add-ons, else the Downloads folder.
@@ -1145,7 +2633,8 @@ pub fn ask_link_for_category(dir: PathBuf, category_id: Option<String>, window: 
                         } else {
                             (chosen_cat.clone(), eff_dir.clone())
                         };
-                        download_checked_with_category(u, sha, cat_id, target_dir, cx);
+                        // Avoid stacking many modal Recycle Bin prompts during bulk multi-line pastes.
+                        download_source_with_options(Source::Link(u), sha, cat_id, target_dir, false, false, cx);
                     }
                 }
                 Ok(())
@@ -1195,13 +2684,6 @@ pub fn connect() -> Result<Rpc, Unavailable> {
         }
     }
     Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
-}
-
-/// Whether hyperdownload can go on with `target`: its state file is beside it.
-pub(crate) fn has_resume_state(target: &Path) -> bool {
-    let mut state = target.as_os_str().to_os_string();
-    state.push(".hdpart.json");
-    Path::new(&state).exists()
 }
 
 /// Whether hyperdownload has something to go on with: an unfinished file of its list (`jobs.json`) with its state beside it, or,
@@ -1283,7 +2765,7 @@ pub fn resume_on_startup(cx: &mut gpui::App) {
         if !gids.is_empty() {
             let _ = cx.update(|cx| {
                 for gid in gids {
-                    follow(gid, cx);
+                    follow_inner(gid, false, cx);
                 }
             });
         }
@@ -1633,6 +3115,45 @@ fn choose_files(
     let _ = win.update(cx, move |_, window, cx| crate::torrent_choice::open(name, files, suggested, tx, window, cx));
 }
 
+/// Asks which of the torrent's files to download ([`choose_files`]). For single-file magnets,
+/// shows the compact `ask_save_folder_with_category` dialog instead.
+/// Before prompting, checks the Recycle Bin for the torrent's top-level name in `dir` (magnet & torrent sweet spot).
+fn ask_files(
+    name: String,
+    dir: PathBuf,
+    files: Vec<(String, u64)>,
+    suggested: Vec<usize>,
+    initial_category: Option<String>,
+    reply: std::sync::mpsc::Sender<Option<(Vec<usize>, Option<String>, PathBuf)>>,
+    cx: &mut gpui::App,
+) {
+    let show_choice = move |name: String, dir: PathBuf, files: Vec<(String, u64)>, suggested: Vec<usize>, initial_category: Option<String>, reply: std::sync::mpsc::Sender<Option<(Vec<usize>, Option<String>, PathBuf)>>, cx: &mut gpui::App| {
+        if files.len() == 1 {
+            let r_save = std::rc::Rc::new(std::cell::Cell::new(Some(reply)));
+            let r_cancel = r_save.clone();
+            ask_save_folder_with_category(
+                name,
+                dir,
+                initial_category,
+                move |chosen_dir, cat, _| {
+                    if let Some(tx) = r_save.take() {
+                        let _ = tx.send(Some((vec![0], cat, chosen_dir)));
+                    }
+                },
+                move |_| {
+                    if let Some(tx) = r_cancel.take() {
+                        let _ = tx.send(None);
+                    }
+                },
+                cx,
+            );
+            return;
+        }
+        choose_files(name, dir, files, suggested, initial_category, reply, cx);
+    };
+    show_choice(name, dir, files, suggested, initial_category, reply, cx);
+}
+
 /// What is downloaded: a link (http, https, magnet) or a `.torrent` file.
 #[derive(Clone, Debug)]
 pub enum Source {
@@ -1673,7 +3194,19 @@ pub fn base64(data: &[u8]) -> String {
     out
 }
 
+/// A link pasted into a folder (Ctrl+V with a link and no files on the clipboard): asks whether to download it there.
 pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
+    if cx.global::<crate::settings::Settings>().hd_ask_folder {
+        let u = url.clone();
+        ask_save_folder(
+            url,
+            dir,
+            move |chosen, cat, cx| download_checked_with_category(u.clone(), None, cat, chosen, cx),
+            |_| {},
+            cx,
+        );
+        return;
+    }
     use crate::prompt::{Button, Kind};
     let Some(win) = cx.active_window() else { return };
     let _ = win.update(cx, move |_, window, cx| {
@@ -1697,6 +3230,165 @@ pub fn offer_pasted_link(url: String, dir: PathBuf, cx: &mut gpui::App) {
 /// Downloads `url` into `dir` as a card of the Status Center. When the add-on is missing, says so and offers its page.
 pub fn download(url: String, dir: PathBuf, cx: &mut gpui::App) {
     download_checked(url, None, dir, cx)
+}
+
+/// Whether hyperdownload can go on with `target`: its state file is beside it.
+pub(crate) fn has_resume_state(target: &Path) -> bool {
+    let mut state = target.as_os_str().to_os_string();
+    state.push(".hdpart.json");
+    Path::new(&state).exists()
+}
+
+/// Lists Recycle Bin items by reading `$I`/`$R` records directly so filenames always preserve their real extensions
+/// (even when Explorer hides known extensions) and lookup works without `explorer.exe` running. Falls back to the shell list.
+#[cfg(windows)]
+fn list_recycle_bin_items() -> Vec<rf_win::recycle::RecycleItem> {
+    let mut items = Vec::new();
+    if rf_win::recycle::load_records(256, &|| false, &mut |batch| items.extend(batch)).is_ok() {
+        return items;
+    }
+    rf_win::recycle::list().unwrap_or_default()
+}
+
+/// Whether both are on the same lettered drive, with no `..` on the way. Pure.
+fn same_drive(a: &Path, b: &Path) -> bool {
+    use std::path::Component;
+    let drive = |p: &Path| {
+        let bytes = p.as_os_str().as_encoded_bytes();
+        let plain = !p.components().any(|c| matches!(c, Component::ParentDir));
+        (plain && bytes.len() > 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| bytes[0].to_ascii_uppercase())
+    };
+    drive(a).is_some() && drive(a) == drive(b)
+}
+
+/// Restores a Recycle Bin item directly via `$R` rename + `$I` removal first (works even when RustyFiles is the shell
+/// and `explorer.exe` is not running), falling back to the shell's undelete verb for cross-volume or occupied targets.
+#[cfg(windows)]
+fn restore_recycle_item(item: &rf_win::recycle::RecycleItem) -> Result<(), String> {
+    // (an unfinished file cannot go on without its resume data, which went to the bin with it)
+    if let Some(target) = target_of_part(item)
+        && !has_resume_state(&target)
+        && let Some(state) = resume_data_in_bin(&list_recycle_bin_items(), item)
+    {
+        restore_one(&state)?;
+    }
+    restore_one(item)
+}
+
+/// The file an unfinished one in the bin was to become; `None` for any other item. Pure.
+#[cfg(windows)]
+fn target_of_part(item: &rf_win::recycle::RecycleItem) -> Option<PathBuf> {
+    let name = item.name.get(..item.name.len().checked_sub(7)?).filter(|n| !n.is_empty() && item.name[n.len()..].eq_ignore_ascii_case(".hdpart"))?;
+    Some(Path::new(&item.original_location).join(name))
+}
+
+/// The resume data that belongs to the unfinished file `part`: of the same place, and deleted nearest to it. Pure.
+#[cfg(windows)]
+fn resume_data_in_bin(items: &[rf_win::recycle::RecycleItem], part: &rf_win::recycle::RecycleItem) -> Option<rf_win::recycle::RecycleItem> {
+    let name = format!("{}.json", part.name);
+    let dir = norm_root_key(Path::new(&part.original_location));
+    items
+        .iter()
+        .filter(|it| it.name.eq_ignore_ascii_case(&name) && norm_root_key(Path::new(&it.original_location)) == dir)
+        .min_by_key(|it| it.deleted_ms.abs_diff(part.deleted_ms))
+        .cloned()
+}
+
+/// The waiting download `gid` goes on with the unfinished file that is back in its place, and starts.
+#[cfg(windows)]
+fn go_on_with_restored(gid: &str, item: &rf_win::recycle::RecycleItem) {
+    let Some(r) = running() else { return };
+    if let Some(target) = target_of_part(item)
+        && let Err(e) = r.call("hd.goOnWith", vec![json!(gid), json!(target.display().to_string())])
+    {
+        log::warn!("{}: it starts again: {e}", target.display());
+    }
+    let _ = r.call("aria2.unpause", vec![json!(gid)]);
+}
+
+#[cfg(windows)]
+fn restore_one(item: &rf_win::recycle::RecycleItem) -> Result<(), String> {
+    let orig = Path::new(&item.original_location).join(&item.name);
+    let bin = PathBuf::from(&item.parsing_path);
+    // (a bin holds the items of its own drive: a record that names another place is not followed)
+    if !same_drive(&orig, &bin) {
+        return Err(crate::t!("Öğe başka bir sürücüden").to_string());
+    }
+    let res = rf_win::recycle::restore_moved(&[(orig, bin)], &|| false);
+    if !res.done.is_empty() {
+        return Ok(());
+    }
+    if res.gone > 0 {
+        return Err("The item is no longer in the Recycle Bin.".to_string());
+    }
+    rf_win::recycle::restore(&[item.clone()]).map_err(|e| e.to_string())
+}
+
+/// Finds a Recycle Bin item matching `filename` (or, with `allow_part`, `<filename>.hdpart` whose resume data is beside the file,
+/// `has_state`, or in the bin too) whose
+/// original folder matches `target_dir`, preferring the most recently deleted match. Pure.
+#[cfg(windows)]
+fn find_in_recycle_bin(items: &[rf_win::recycle::RecycleItem], filename: &str, target_dir: &Path, allow_part: bool, has_state: bool) -> Option<usize> {
+    let want = filename.trim();
+    if want.is_empty() {
+        return None;
+    }
+    let want_dir = target_dir.to_string_lossy().replace('/', "\\");
+    let want_dir = want_dir.trim_end_matches('\\');
+    let want_drive = want_dir.as_bytes().get(0).copied().filter(|_| want_dir.as_bytes().get(1) == Some(&b':')).map(|b| b.to_ascii_uppercase());
+    let dir_matches = |it: &rf_win::recycle::RecycleItem| {
+        if let (Some(wd), false) = (want_drive, it.parsing_path.is_empty()) {
+            let pb = it.parsing_path.as_bytes();
+            let it_drive = pb.get(0).copied().filter(|_| pb.get(1) == Some(&b':')).map(|b| b.to_ascii_uppercase());
+            if it_drive != Some(wd) {
+                return false;
+            }
+        }
+        if want_dir.is_empty() {
+            return true;
+        }
+        let orig = it.original_location.replace('/', "\\");
+        let orig = orig.trim_end_matches('\\');
+        orig.eq_ignore_ascii_case(want_dir)
+    };
+    if allow_part {
+        let part = format!("{want}.hdpart");
+        if let Some((i, _)) = items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| dir_matches(it) && it.name.eq_ignore_ascii_case(&part) && (has_state || resume_data_in_bin(items, it).is_some()))
+            .max_by_key(|(_, it)| it.deleted_ms)
+        {
+            return Some(i);
+        }
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, it)| dir_matches(it) && it.name.eq_ignore_ascii_case(want))
+        .max_by_key(|(_, it)| it.deleted_ms)
+        .map(|(i, _)| i)
+}
+
+#[cfg(windows)]
+fn find_in_recycle_bin_dirs(
+    items: &[rf_win::recycle::RecycleItem],
+    filename: &str,
+    dirs: &[PathBuf],
+    allow_part: bool,
+) -> Option<rf_win::recycle::RecycleItem> {
+    let mut seen = std::collections::HashSet::new();
+    for dir in dirs {
+        let key = norm_root_key(dir);
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        let has_state = allow_part && has_resume_state(&dir.join(filename));
+        if let Some(idx) = find_in_recycle_bin(items, filename, dir, allow_part, has_state) {
+            return items.get(idx).cloned();
+        }
+    }
+    None
 }
 
 fn bencode_read_bytes<'a>(b: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
@@ -1880,6 +3572,692 @@ pub(crate) fn torrent_file_list(data: &[u8]) -> Option<(String, Vec<(String, u64
     None
 }
 
+/// Minimal, bounds-checked bencode reader that extracts `info.name` (or `info.name.utf-8`) from a `.torrent` file.
+pub(crate) fn torrent_info_name(data: &[u8]) -> Option<String> {
+    let read_bytes = bencode_read_bytes;
+    let skip = bencode_skip;
+    let mut pos = 0;
+    if *data.get(pos)? != b'd' {
+        return None;
+    }
+    pos += 1;
+    while *data.get(pos)? != b'e' {
+        let key = read_bytes(data, &mut pos)?;
+        if key == b"info" {
+            if *data.get(pos)? != b'd' {
+                return None;
+            }
+            pos += 1;
+            let mut plain = None;
+            let mut utf8 = None;
+            while *data.get(pos)? != b'e' {
+                let ik = read_bytes(data, &mut pos)?;
+                if ik == b"name.utf-8" {
+                    utf8 = std::str::from_utf8(read_bytes(data, &mut pos)?).ok().map(str::to_string);
+                } else if ik == b"name" {
+                    plain = std::str::from_utf8(read_bytes(data, &mut pos)?).ok().map(str::to_string);
+                } else {
+                    skip(data, &mut pos, 1)?;
+                }
+            }
+            return utf8.or(plain).and_then(|n| safe_filename_component(&n));
+        }
+        skip(data, &mut pos, 1)?;
+    }
+    None
+}
+
+/// Returns `Some(target_path)` when `dir.join(filename)` already exists as a regular file on disk (ignoring `.hdpart` resumes
+/// and rejecting any traversal/absolute/drive-prefixed filename).
+pub(crate) fn existing_file_conflict(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let name = safe_filename_component(filename)?;
+    if name.contains("://") || name == "magnet" || name.to_ascii_lowercase().ends_with(".hdpart") {
+        return None;
+    }
+    let candidate = dir.join(&name);
+    if candidate.parent() != Some(dir) {
+        return None;
+    }
+    candidate.is_file().then_some(candidate)
+}
+
+/// Detects an already-in-progress HyperDownload `.hdpart` file for `filename` in `dir`.
+pub(crate) fn existing_active_download_conflict(dir: &Path, filename: &str) -> Option<PathBuf> {
+    let name = safe_filename_component(filename)?;
+    if name.contains("://") || name == "magnet" || name.to_ascii_lowercase().ends_with(".hdpart") {
+        return None;
+    }
+    let part = dir.join(format!("{name}.hdpart"));
+    if part.parent() != Some(dir) {
+        return None;
+    }
+    part.is_file().then_some(part)
+}
+
+struct StandaloneChoiceBtn {
+    label: &'static str,
+    primary: bool,
+    danger: bool,
+    run: std::rc::Rc<dyn Fn(bool, &mut gpui::App)>,
+}
+
+struct StandaloneChoiceWindow {
+    title: &'static str,
+    message: String,
+    remember_label: Option<&'static str>,
+    remember: bool,
+    buttons: Vec<StandaloneChoiceBtn>,
+    on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    answered: std::rc::Rc<std::cell::Cell<bool>>,
+    prev_fg: isize,
+    guard: Option<StandaloneWindowGuard>,
+    glass: crate::glass_watch::WindowGlass,
+    focus: gpui::FocusHandle,
+}
+
+impl StandaloneChoiceWindow {
+    fn press(&mut self, ix: usize, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if let Some(btn) = self.buttons.get(ix)
+            && !self.answered.replace(true)
+        {
+            let run = btn.run.clone();
+            let remember = self.remember;
+            run(remember, cx);
+        }
+        let prev_fg = self.prev_fg;
+        let _ = self.guard.take();
+        window.remove_window();
+        if prev_fg != 0 && !standalone_window_open() {
+            restore_foreground_hwnd(prev_fg);
+        }
+    }
+
+    fn cancel(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        if !self.answered.replace(true) {
+            (self.on_cancel)(cx);
+        }
+        let prev_fg = self.prev_fg;
+        let _ = self.guard.take();
+        window.remove_window();
+        if prev_fg != 0 && !standalone_window_open() {
+            restore_foreground_hwnd(prev_fg);
+        }
+        cx.defer(|cx| crate::last_window::settle(cx, false));
+    }
+}
+
+impl gpui::Render for StandaloneChoiceWindow {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use rf_ui::IconName as L;
+        use rf_ui::{Icon, h_flex, v_flex};
+        use rf_ui::FluentBuilder as _;
+        use gpui::*;
+
+        let p = crate::theme::Palette::for_window(window);
+        self.glass.sync(
+            crate::theme::window_glass(),
+            p.dark,
+            crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+            window,
+            cx,
+            |w: &mut StandaloneChoiceWindow| &mut w.glass,
+        );
+        let normal_hover = p.dialog_button_hover();
+        let normal_pressed = p.dialog_button_pressed();
+        let mut row = h_flex().gap_2().justify_end();
+        for (ix, b) in self.buttons.iter().enumerate() {
+            let (bg, fg) = if b.primary {
+                (p.accent, p.accent_text)
+            } else if b.danger {
+                (p.danger, p.accent_text)
+            } else {
+                (p.hover, p.text)
+            };
+            row = row.child(
+                div()
+                    .id(("hd-sc-btn", ix))
+                    .min_w(px(96.))
+                    .h(px(32.))
+                    .px_4()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(crate::theme::RADIUS_SM)
+                    .text_sm()
+                    .cursor_pointer()
+                    .bg(bg)
+                    .text_color(fg)
+                    .when(!b.primary && !b.danger, |d| d.border_1().border_color(p.border).hover(move |s| s.bg(normal_hover)).active(move |s| s.bg(normal_pressed)))
+                    .when(b.primary, |d| d.hover(|s| p.dialog_primary_hover(s)).active(|s| s.bg(p.dialog_colored_button(p.accent, true))))
+                    .when(b.danger, |d| d.hover(|s| s.bg(p.dialog_colored_button(bg, false))).active(|s| s.bg(p.dialog_colored_button(bg, true))))
+                    .child(b.label)
+                    .on_click(cx.listener(move |this, _, window, cx| this.press(ix, window, cx))),
+            );
+        }
+        let rem = self.remember;
+        v_flex()
+            .size_full()
+            .bg(p.content_bg)
+            .text_color(p.text)
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "escape" => {
+                    cx.stop_propagation();
+                    this.cancel(window, cx);
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    this.press(0, window, cx);
+                }
+                _ => {}
+            }))
+            .child(
+                p.title_bar(
+                    crate::theme::TITLEBAR_H,
+                    h_flex().gap_2().items_center().text_xs().text_color(p.text_secondary).child("hyperdownload").into_any_element(),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .p_5()
+                    .gap_4()
+                    .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title))
+                    .child(div().flex_1().text_sm().text_color(p.text_secondary).child(self.message.clone()))
+                    .when_some(self.remember_label, |d, label| {
+                        d.child(
+                            h_flex()
+                                .id("hd-sc-remember")
+                                .h(px(30.))
+                                .px_2()
+                                .gap_2()
+                                .items_center()
+                                .rounded(crate::theme::RADIUS_SM)
+                                .border_1()
+                                .border_color(p.border)
+                                .bg(p.card_bg)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(p.hover))
+                                .child(
+                                    div()
+                                        .size(px(16.))
+                                        .flex_shrink_0()
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(if rem { p.accent } else { p.border })
+                                        .when(rem, |d| d.bg(p.accent).flex().items_center().justify_center().child(Icon::new(L::Check).size(px(12.)).text_color(p.accent_text))),
+                                )
+                                .child(div().flex_1().min_w_0().truncate().text_sm().child(label))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.remember = !this.remember;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(row),
+            )
+    }
+}
+
+fn open_standalone_choice(
+    title: &'static str,
+    message: String,
+    remember_label: Option<&'static str>,
+    buttons: Vec<StandaloneChoiceBtn>,
+    on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    cx: &mut gpui::App,
+) {
+    use gpui::*;
+    let prev_fg = current_external_foreground_hwnd();
+    let answered = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ans_close = answered.clone();
+    let ans_err = answered.clone();
+    let cancel_close = on_cancel.clone();
+    let cancel_err = on_cancel.clone();
+    let guard = StandaloneWindowGuard::new();
+    let height = if remember_label.is_some() { 275. } else { 230. };
+    let bounds = WindowBounds::centered(None, size(px(540.), px(height)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(460.), px(200.))),
+        is_resizable: false,
+        focus: true,
+        show: true,
+        window_background: crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop),
+        ..rf_ui::title_bar::window_options()
+    };
+    let opened = cx.open_window(options, move |window, cx| {
+        window.set_window_title("hyperdownload");
+        crate::glass::keep_out_of_capture(crate::look::window::hwnd_of(window));
+        window.on_window_should_close(cx, move |_, cx| {
+            if !ans_close.replace(true) {
+                cancel_close(cx);
+            }
+            cx.defer(move |cx| {
+                if prev_fg != 0 && !standalone_window_open() {
+                    restore_foreground_hwnd(prev_fg);
+                }
+                crate::last_window::settle(cx, false);
+            });
+            true
+        });
+        cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            StandaloneChoiceWindow {
+                title,
+                message,
+                remember_label,
+                remember: false,
+                buttons,
+                on_cancel,
+                answered,
+                prev_fg,
+                guard: Some(guard),
+                glass: Default::default(),
+                focus,
+            }
+        })
+    });
+    cx.spawn(async move |cx| match opened.await {
+        Ok(h) => {
+            let _ = cx.update(|cx| {
+                let _ = h.update(cx, |_, window, _| activate_popup_window(window));
+            });
+        }
+        Err(e) => {
+            log::warn!("standalone choice window: {e:#}");
+            let _ = cx.update(|cx| {
+                if !ans_err.replace(true) {
+                    cancel_err(cx);
+                }
+            });
+        }
+    })
+    .detach();
+}
+
+/// Checks if `dir.join(filename)` already exists on disk and honors `settings.hd_existing_file` (`ask`, `rename`, `replace`, `cancel`).
+/// Never deletes the existing file inside the prompt: instead passes `Some(existing_path)` to `on_proceed` when the user
+/// chooses "Replace existing", so deletion only happens at commit time if the confirmed destination matches.
+fn check_existing_file_then(
+    dir: &Path,
+    filename: &str,
+    on_proceed: impl Fn(Option<PathBuf>, &mut gpui::App) + 'static,
+    on_cancel: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    let (dir, filename) = (dir.to_path_buf(), filename.to_string());
+    cx.spawn(async move |cx| {
+        let look = (dir, filename.clone());
+        let (existing, going) = cx
+            .background_executor()
+            .spawn(async move { (existing_file_conflict(&look.0, &look.1), existing_active_download_conflict(&look.0, &look.1).is_some()) })
+            .await;
+        cx.update(|cx| existing_file_then(existing, going, &filename, on_proceed, on_cancel, cx));
+    })
+    .detach();
+}
+
+/// [`check_existing_file_then`] once the disk has answered: the file that is there, and whether one is being downloaded there.
+fn existing_file_then(
+    existing: Option<PathBuf>,
+    going: bool,
+    filename: &str,
+    on_proceed: impl Fn(Option<PathBuf>, &mut gpui::App) + 'static,
+    on_cancel: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    if let Some(existing) = existing {
+        let pref = cx.global::<crate::settings::Settings>().hd_existing_file.clone();
+        match pref.as_str() {
+            "rename" => {
+                on_proceed(None, cx);
+                return;
+            }
+            "replace" => {
+                on_proceed(Some(existing), cx);
+                return;
+            }
+            "cancel" => {
+                on_cancel(cx);
+                return;
+            }
+            _ => {}
+        }
+        let msg = crate::t!("\"{name}\" zaten bu klasörde mevcut.\nNe yapmak istersiniz?").replace("{name}", filename);
+        let on_proceed = std::rc::Rc::new(on_proceed);
+        let on_cancel = std::rc::Rc::new(on_cancel);
+        let (p_ren, p_rep, c_btn) = (on_proceed.clone(), on_proceed, on_cancel.clone());
+        open_standalone_choice(
+            crate::t!("Dosya zaten var"),
+            msg,
+            Some(crate::t!("Seçimimi hatırla (bir daha sorma)")),
+            vec![
+                StandaloneChoiceBtn {
+                    label: crate::t!("Yeni adla indir"),
+                    primary: true,
+                    danger: false,
+                    run: std::rc::Rc::new(move |rem, cx| {
+                        if rem {
+                            crate::settings::update(cx, |s| s.hd_existing_file = "rename".to_string());
+                        }
+                        p_ren(None, cx);
+                    }),
+                },
+                StandaloneChoiceBtn {
+                    label: crate::t!("Üzerine yaz"),
+                    primary: false,
+                    danger: true,
+                    run: std::rc::Rc::new(move |rem, cx| {
+                        if rem {
+                            crate::settings::update(cx, |s| s.hd_existing_file = "replace".to_string());
+                        }
+                        p_rep(Some(existing.clone()), cx);
+                    }),
+                },
+                StandaloneChoiceBtn {
+                    label: crate::t!("İptal"),
+                    primary: false,
+                    danger: false,
+                    run: std::rc::Rc::new(move |rem, cx| {
+                        if rem {
+                            crate::settings::update(cx, |s| s.hd_existing_file = "cancel".to_string());
+                        }
+                        c_btn(cx);
+                    }),
+                },
+            ],
+            on_cancel,
+            cx,
+        );
+        return;
+    }
+    if going {
+        let pref = cx.global::<crate::settings::Settings>().hd_existing_file.clone();
+        if pref == "rename" {
+            on_proceed(None, cx);
+            return;
+        }
+        if pref == "cancel" {
+            on_cancel(cx);
+            return;
+        }
+        let msg = crate::t!("\"{name}\" zaten bu klasörde indiriliyor.\nNe yapmak istersiniz?").replace("{name}", filename);
+        let on_proceed = std::rc::Rc::new(on_proceed);
+        let on_cancel = std::rc::Rc::new(on_cancel);
+        let (p_ren, c_btn) = (on_proceed, on_cancel.clone());
+        open_standalone_choice(
+            crate::t!("Dosya zaten var"),
+            msg,
+            None,
+            vec![
+                StandaloneChoiceBtn {
+                    label: crate::t!("Yeni adla indir"),
+                    primary: true,
+                    danger: false,
+                    run: std::rc::Rc::new(move |_, cx| p_ren(None, cx)),
+                },
+                StandaloneChoiceBtn {
+                    label: crate::t!("İptal"),
+                    primary: false,
+                    danger: false,
+                    run: std::rc::Rc::new(move |_, cx| c_btn(cx)),
+                },
+            ],
+            on_cancel,
+            cx,
+        );
+        return;
+    }
+    on_proceed(None, cx);
+}
+
+#[cfg(windows)]
+fn restore_recycle_item_async(
+    item: rf_win::recycle::RecycleItem,
+    on_restore: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    on_fresh: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)>,
+    cx: &mut gpui::App,
+) {
+    cx.spawn(async move |cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { restore_recycle_item(&item) })
+            .await;
+        match res {
+            Ok(()) => {
+                let _ = cx.update(|cx| on_restore(cx));
+            }
+            Err(err) => {
+                let cb_cancel_err = on_cancel.clone();
+                let cb_fresh_err = on_fresh;
+                let _ = cx.update(|cx| {
+                    open_standalone_choice(
+                        crate::t!("Geri yüklenemedi"),
+                        err,
+                        None,
+                        vec![
+                            StandaloneChoiceBtn {
+                                label: crate::t!("Tekrar indir"),
+                                primary: true,
+                                danger: false,
+                                run: std::rc::Rc::new(move |_, cx| cb_fresh_err(cx)),
+                            },
+                            StandaloneChoiceBtn {
+                                label: crate::t!("İptal"),
+                                primary: false,
+                                danger: false,
+                                run: std::rc::Rc::new(move |_, cx| cb_cancel_err(cx)),
+                            },
+                        ],
+                        on_cancel,
+                        cx,
+                    );
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Shared Recycle Bin prompt used for direct links, browser downloads, `.torrent` files, and magnet metadata.
+/// Honors `settings.hd_recycle_bin_action` (`"ask"`, `"restore"`, `"redownload"`, `"cancel"`) and always opens
+/// in its own standalone dialog window (never requires or launches a File Explorer window).
+#[cfg(windows)]
+fn prompt_recycle_bin_match(
+    item: rf_win::recycle::RecycleItem,
+    is_part: bool,
+    on_restore: impl Fn(&mut gpui::App) + 'static,
+    on_fresh: impl Fn(&mut gpui::App) + 'static,
+    on_cancel: impl Fn(&mut gpui::App) + 'static,
+    cx: &mut gpui::App,
+) {
+    let pref = cx.global::<crate::settings::Settings>().hd_recycle_bin_action.clone();
+    let on_restore: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(on_restore);
+    let on_fresh: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(on_fresh);
+    let on_cancel: std::rc::Rc<dyn Fn(&mut gpui::App)> = std::rc::Rc::new(on_cancel);
+    match pref.as_str() {
+        "redownload" => {
+            on_fresh(cx);
+            return;
+        }
+        "cancel" => {
+            on_cancel(cx);
+            return;
+        }
+        "restore" => {
+            restore_recycle_item_async(item, on_restore, on_fresh, on_cancel, cx);
+            return;
+        }
+        _ => {}
+    }
+    let item_name = item.name.clone();
+    let msg = if is_part {
+        crate::t!("\"{name}\" Geri Dönüşüm Kutusu'nda bulundu.\nGeri yükleyip kaldığı yerden indirmeye devam edilsin mi?").replace("{name}", &item_name)
+    } else {
+        crate::t!("\"{name}\" zaten Geri Dönüşüm Kutusu'nda.\nTekrar indirmek yerine Geri Dönüşüm Kutusu'ndan geri yüklensin mi?").replace("{name}", &item_name)
+    };
+    let (cb_r, cb_f_btn, cb_c_btn) = (on_restore, on_fresh.clone(), on_cancel.clone());
+    let (cb_f_err_src, cb_c_err_src) = (on_fresh, on_cancel.clone());
+    open_standalone_choice(
+        crate::t!("Geri Dönüşüm Kutusu'nda bulundu"),
+        msg,
+        Some(crate::t!("Seçimimi hatırla (bir daha sorma)")),
+        vec![
+            StandaloneChoiceBtn {
+                label: if is_part { crate::t!("Geri yükle ve sürdür") } else { crate::t!("Geri yükle") },
+                primary: true,
+                danger: false,
+                run: std::rc::Rc::new(move |rem, cx| {
+                    if rem {
+                        crate::settings::update(cx, |s| s.hd_recycle_bin_action = "restore".to_string());
+                    }
+                    restore_recycle_item_async(item.clone(), cb_r.clone(), cb_f_err_src.clone(), cb_c_err_src.clone(), cx);
+                }),
+            },
+            StandaloneChoiceBtn {
+                label: crate::t!("Tekrar indir"),
+                primary: false,
+                danger: false,
+                run: std::rc::Rc::new(move |rem, cx| {
+                    if rem {
+                        crate::settings::update(cx, |s| s.hd_recycle_bin_action = "redownload".to_string());
+                    }
+                    cb_f_btn(cx);
+                }),
+            },
+            StandaloneChoiceBtn {
+                label: crate::t!("İptal"),
+                primary: false,
+                danger: false,
+                run: std::rc::Rc::new(move |rem, cx| {
+                    if rem {
+                        crate::settings::update(cx, |s| s.hd_recycle_bin_action = "cancel".to_string());
+                    }
+                    cb_c_btn(cx);
+                }),
+            },
+        ],
+        on_cancel,
+        cx,
+    );
+}
+
+fn start_download_with_replace(
+    s: Source,
+    h: Option<String>,
+    c: Option<String>,
+    d: PathBuf,
+    rp: Option<PathBuf>,
+    lbl: String,
+    cx: &mut gpui::App,
+) {
+    if let Some(rp) = rp {
+        let d_bg = d.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor()
+                .spawn(async move { recycle_replaced(Some(rp), &d_bg, &lbl) })
+                .await;
+            let _ = cx.update(|cx| download_source_with_hash_and_category(s, h, c, d, cx));
+        })
+        .detach();
+    } else {
+        download_source_with_hash_and_category(s, h, c, d, cx);
+    }
+}
+
+/// Checks if a matching file (or resumable `.hdpart` with matching `.hdpart.json`) is in the Windows Recycle Bin before starting
+/// `download_source_with_hash_and_category`. If found, applies `hd_recycle_bin_action` or prompts the user.
+/// Deletes `replace_path` only when proceeding with a fresh download (never before a Recycle Bin restore/cancel).
+#[cfg(windows)]
+fn check_recycle_bin_then_download(
+    source: Source,
+    sha256: Option<String>,
+    category_id: Option<String>,
+    dir: PathBuf,
+    replace_path: Option<PathBuf>,
+    replace_label: String,
+    cx: &mut gpui::App,
+) {
+    // Never bypass user-supplied SHA-256 checksum verification by restoring a file from the Recycle Bin.
+    if sha256.is_some() || cx.global::<crate::settings::Settings>().hd_recycle_bin_action == "redownload" {
+        start_download_with_replace(source, sha256, category_id, dir, replace_path, replace_label, cx);
+        return;
+    }
+    let check_dir = dir.clone();
+    let source_for_name = source.clone();
+    cx.spawn(async move |cx| {
+        let hit = cx
+            .background_executor()
+            .spawn(async move {
+                let name = match &source_for_name {
+                    Source::Link(u) if !u.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) => {
+                        let n = label_of(u);
+                        if n.is_empty() || n.contains("://") { String::new() } else { n }
+                    }
+                    _ => String::new(),
+                };
+                if name.is_empty() {
+                    return None;
+                }
+                let target = check_dir.join(&name);
+                let has_state = has_resume_state(&target);
+                let items = list_recycle_bin_items();
+                let idx = find_in_recycle_bin(&items, &name, &check_dir, true, has_state)?;
+                items.into_iter().nth(idx)
+            })
+            .await;
+        let _ = cx.update(|cx| {
+            let Some(item) = hit else {
+                start_download_with_replace(source, sha256, category_id, dir, replace_path, replace_label, cx);
+                return;
+            };
+            let is_part = item.name.to_ascii_lowercase().ends_with(".hdpart");
+            let part = item.clone();
+            let (s_restore, h_restore, c_restore, d_restore) = (source.clone(), sha256.clone(), category_id.clone(), dir.clone());
+            let (s_fresh, h_fresh, c_fresh, d_fresh, rp_fresh, lbl_fresh) = (source, sha256, category_id, dir, replace_path, replace_label);
+            prompt_recycle_bin_match(
+                item,
+                is_part,
+                move |cx| {
+                    if is_part {
+                        let (part, source, hash, category, dir) = (part.clone(), s_restore.clone(), h_restore.clone(), c_restore.clone(), d_restore.clone());
+                        cx.spawn(async move |cx| {
+                            let (link, to) = (source.clone(), dir.clone());
+                            // added waiting, so that it takes the file over before anything of its own is written
+                            let gid = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let Source::Link(url) = link else { return None };
+                                    let gid = connect().ok()?.call("aria2.addUri", vec![json!([url]), json!({ "dir": to.display().to_string(), "pause": true })]).ok()?;
+                                    let gid = gid.as_str()?.to_string();
+                                    go_on_with_restored(&gid, &part);
+                                    Some(gid)
+                                })
+                                .await;
+                            cx.update(|cx| download_source_with_hash_and_category(gid.map_or(source, Source::Follow), hash, category, dir, cx));
+                        })
+                        .detach();
+                    } else {
+                        cx.defer(|cx| crate::last_window::settle(cx, false));
+                    }
+                },
+                move |cx| {
+                    start_download_with_replace(s_fresh.clone(), h_fresh.clone(), c_fresh.clone(), d_fresh.clone(), rp_fresh.clone(), lbl_fresh.clone(), cx);
+                },
+                |cx| cx.defer(|cx| crate::last_window::settle(cx, false)),
+                cx,
+            );
+        });
+    })
+    .detach();
+}
+
 /// Downloads `url` into `dir`, optionally verifying `sha256` after completion.
 /// Auto-assigns a category when `url` matches a category URL/site rule.
 pub fn download_checked(url: String, sha256: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
@@ -1889,7 +4267,44 @@ pub fn download_checked(url: String, sha256: Option<String>, dir: PathBuf, cx: &
 
 /// Downloads `url` into `dir`, tagging it with `category_id` and optionally verifying `sha256`.
 pub fn download_checked_with_category(url: String, sha256: Option<String>, category_id: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
-    download_source_with_hash_and_category(Source::Link(url), sha256, category_id, dir, cx);
+    let label = if url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("magnet:")) { String::new() } else { label_of(&url) };
+    let check_dir = dir.clone();
+    let label_for_del = label.clone();
+    let proceed_after_conflict = move |replace_path: Option<PathBuf>, cx: &mut gpui::App| {
+        #[cfg(windows)]
+        {
+            check_recycle_bin_then_download(
+                Source::Link(url.clone()),
+                sha256.clone(),
+                category_id.clone(),
+                dir.clone(),
+                replace_path,
+                label_for_del.clone(),
+                cx,
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(rp) = replace_path {
+                let d_bg = dir.clone();
+                let f_bg = label_for_del.clone();
+                let url_c = url.clone();
+                let sha_c = sha256.clone();
+                let cat_c = category_id.clone();
+                let dir_c = dir.clone();
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .spawn(async move { recycle_replaced(Some(rp), &d_bg, &f_bg) })
+                        .await;
+                    let _ = cx.update(|cx| download_source_with_hash_and_category(Source::Link(url_c), sha_c, cat_c, dir_c, cx));
+                })
+                .detach();
+            } else {
+                download_source_with_hash_and_category(Source::Link(url.clone()), sha256.clone(), category_id.clone(), dir.clone(), cx);
+            }
+        }
+    };
+    check_existing_file_then(&check_dir, &label, proceed_after_conflict, |_| {}, cx);
 }
 
 /// Reads `HostUrl=` and `ReferrerUrl=` from a downloaded `.torrent` file's NTFS `:Zone.Identifier` stream.
@@ -2020,35 +4435,290 @@ fn torrent_bencode_urls(data: &[u8]) -> Vec<String> {
     out
 }
 
-/// Downloads a `.torrent` file: into the folder of the category that fits where it came from, its name, or its largest file.
+/// A `.torrent` file's download, into `dir`. Matches category URL/site rules from `:Zone.Identifier`,
+/// originating browser page (`source_page`), and `.torrent` bencode URLs before falling back to `match_extension()`.
 pub fn download_torrent(file: PathBuf, dir: PathBuf, cx: &mut gpui::App) {
-    let look = file.clone();
+    download_torrent_with_ref(file, dir, None, cx);
+}
+
+/// Starts a torrent of one file. The old file goes to the Recycle Bin first when it is to be replaced; else, when a file of that name
+/// is there, the torrent gets a folder of its own beside it: a torrent cannot rename its file, and would write into the old one.
+fn start_one_file_torrent(file: PathBuf, category: Option<String>, dir: PathBuf, name: String, replace: Option<PathBuf>, skip_ask: bool, cx: &mut gpui::App) {
     cx.spawn(async move |cx| {
-        let cat = cx.background_executor().spawn(async move { category_of_torrent(&look) }).await;
+        let dir = cx
+            .background_executor()
+            .spawn(async move {
+                recycle_replaced(replace, &dir, &name);
+                folder_for_one_file(&dir, &name)
+            })
+            .await;
         cx.update(|cx| {
-            let to = cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
-            download_source_with_hash_and_category(Source::TorrentFile(file), None, cat.map(|c| c.id), to, cx);
+            if brings_to_front(cx) {
+                reveal_downloads(cx);
+            }
+            download_source_with_options_and_files(Source::TorrentFile(file), None, category, dir, false, skip_ask, None, cx);
         });
     })
     .detach();
 }
 
-fn category_of_torrent(file: &Path) -> Option<crate::hd_categories::Category> {
-    let bytes = std::fs::read(file).unwrap_or_default();
-    let mut urls = read_zone_identifier_urls(file);
-    urls.extend(torrent_bencode_urls(&bytes));
-    let store = crate::hd_categories::load_arc();
-    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
-    let (name, files) = torrent_file_list(&bytes).unwrap_or_default();
-    store
-        .match_any_url(&refs)
-        .or_else(|| store.match_keyword(&name).map(|(c, _)| c))
-        .or_else(|| files.iter().max_by_key(|(_, len)| *len).and_then(|(path, _)| store.match_extension(path)))
-        .cloned()
+/// `dir`, or the first free `name (1)`, `name (2)`... in it when it has a file called `name`.
+fn folder_for_one_file(dir: &Path, name: &str) -> PathBuf {
+    if existing_file_conflict(dir, name).is_none() {
+        return dir.to_path_buf();
+    }
+    let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    (1..1000).map(|n| dir.join(format!("{stem} ({n})"))).find(|p| !p.exists()).unwrap_or_else(|| dir.to_path_buf())
+}
+
+fn download_torrent_with_ref(file: PathBuf, dir: PathBuf, source_page: Option<String>, cx: &mut gpui::App) {
+    let bring_front = brings_to_front(cx);
+    let ask_folder = cx.global::<crate::settings::Settings>().hd_ask_folder;
+    let recycle_pref = cx.global::<crate::settings::Settings>().hd_recycle_bin_action.clone();
+    let file_bg = file.clone();
+    let check_dir = dir.clone();
+    cx.spawn(async move |cx| {
+        let (bytes, url_cat, url_reason, bin_hit) = cx
+            .background_executor()
+            .spawn(async move {
+                const MAX_TORRENT_BYTES: u64 = 32 * 1024 * 1024;
+                let bytes = std::fs::File::open(&file_bg).ok().and_then(|f| {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    f.take(MAX_TORRENT_BYTES + 1).read_to_end(&mut buf).ok()?;
+                    (buf.len() as u64 <= MAX_TORRENT_BYTES).then_some(buf)
+                });
+                let mut cand_urls: Vec<String> = Vec::new();
+                if let Some(ref sp) = source_page {
+                    cand_urls.push(sp.clone());
+                }
+                cand_urls.extend(read_zone_identifier_urls(&file_bg));
+                if let Some(ref b) = bytes {
+                    cand_urls.extend(torrent_bencode_urls(b));
+                }
+                let cat_store = crate::hd_categories::load_arc();
+                let url_hit = if !cand_urls.is_empty() {
+                    let refs: Vec<&str> = cand_urls.iter().map(String::as_str).collect();
+                    cat_store.match_any_url_with_reason(&refs).map(|(c, r)| (c.clone(), r))
+                } else {
+                    None
+                };
+                let url_cat = url_hit.as_ref().map(|(c, _)| c.clone());
+                let url_reason = url_hit.map(|(_, r)| r);
+                #[cfg(windows)]
+                let bin_hit = if recycle_pref != "redownload" {
+                    bytes
+                        .as_deref()
+                        .and_then(torrent_info_name)
+                        .filter(|n| !n.is_empty())
+                        .and_then(|tname| {
+                            let mut check_dirs = Vec::new();
+                            if let Some(folder) = url_cat
+                                .as_ref()
+                                .and_then(|c| c.folder.clone())
+                                .or_else(|| cat_store.match_extension(&tname).and_then(|c| c.folder.clone()))
+                            {
+                                check_dirs.push(folder);
+                            }
+                            check_dirs.push(check_dir);
+                            let items = list_recycle_bin_items();
+                            find_in_recycle_bin_dirs(&items, &tname, &check_dirs, false)
+                        })
+                } else {
+                    None
+                };
+                #[cfg(not(windows))]
+                let bin_hit: Option<()> = {
+                    let _ = (&recycle_pref, &check_dir);
+                    None
+                };
+                (bytes, url_cat, url_reason, bin_hit)
+            })
+            .await;
+        let bytes: Option<std::sync::Arc<[u8]>> = bytes.map(Into::into);
+        let _ = cx.update(|cx| {
+            let start_torrent = move |cx: &mut gpui::App| {
+                let file = file.clone();
+                let dir = dir.clone();
+                let url_cat = url_cat.clone();
+                let url_reason = url_reason.clone();
+                let parsed = bytes.as_deref().and_then(torrent_file_list);
+                let parsed_ok = parsed.is_some();
+                if let Some((name, files)) = parsed
+                    && files.len() > 1
+                {
+                    let auto_cat = url_cat.clone().or_else(|| {
+                        let cat_store = crate::hd_categories::load_arc();
+                        cat_store
+                            .match_keyword(&name)
+                            .map(|(c, _)| c.clone())
+                            .or_else(|| files.iter().max_by_key(|(_, b)| *b).and_then(|(p, _)| cat_store.match_extension(p).cloned()))
+                    });
+                    let chosen_dir = auto_cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or_else(|| dir.clone());
+                    if !ask_folder {
+                        let dir_for_start = chosen_dir.clone();
+                        let start_now = move |cx: &mut gpui::App| {
+                            if bring_front {
+                                reveal_downloads(cx);
+                            }
+                            download_source_with_options_and_files(
+                                Source::TorrentFile(file.clone()),
+                                None,
+                                auto_cat.clone().map(|c| c.id),
+                                dir_for_start.clone(),
+                                false,
+                                true,
+                                None,
+                                cx,
+                            );
+                        };
+                        if !name.is_empty()
+                            && chosen_dir.join(&name).exists()
+                            && cx.global::<crate::settings::Settings>().hd_existing_file == "ask"
+                        {
+                            let msg = crate::t!("\"{name}\" zaten bu klasörde mevcut.\nDevam edilip mevcut dosyalar doğrulansın mı?").replace("{name}", &name);
+                            open_standalone_choice(
+                                crate::t!("Klasör zaten var"),
+                                msg,
+                                None,
+                                vec![
+                                    StandaloneChoiceBtn {
+                                        label: crate::t!("Devam et ve doğrula"),
+                                        primary: true,
+                                        danger: false,
+                                        run: std::rc::Rc::new(move |_, cx| start_now(cx)),
+                                    },
+                                    StandaloneChoiceBtn {
+                                        label: crate::t!("İptal"),
+                                        primary: false,
+                                        danger: false,
+                                        run: std::rc::Rc::new(|_, cx| cx.defer(|cx| crate::last_window::settle(cx, false))),
+                                    },
+                                ],
+                                std::rc::Rc::new(|cx| cx.defer(|cx| crate::last_window::settle(cx, false))),
+                                cx,
+                            );
+                            return;
+                        }
+                        start_now(cx);
+                        return;
+                    }
+                    let suggested: Vec<usize> = (0..files.len()).collect();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let (otx, orx) = futures::channel::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let _ = otx.send(rx.recv().ok().flatten());
+                    });
+                    choose_files(name, chosen_dir, files, suggested, auto_cat.map(|c| c.id), tx, cx);
+                    cx.spawn(async move |cx| {
+                        let answer = orx.await.ok().flatten();
+                        let _ = cx.update(|cx| {
+                            if let Some((chosen, cat, chosen_dir)) = answer {
+                                if brings_to_front(cx) {
+                                    reveal_downloads(cx);
+                                }
+                                download_source_with_options_and_files(
+                                    Source::TorrentFile(file),
+                                    None,
+                                    cat,
+                                    chosen_dir,
+                                    false,
+                                    true,
+                                    Some(chosen),
+                                    cx,
+                                );
+                            } else if !crate::workspace::any_main_window(cx) && !standalone_window_open() {
+                                crate::last_window::settle(cx, false);
+                            }
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+                let parsed_name = bytes.as_deref().and_then(torrent_info_name);
+                // When a single-file `.torrent` matches a URL/site category rule WITH a save folder, save directly into it.
+                if let Some(ref cat) = url_cat
+                    && cat.folder.is_some()
+                {
+                    let chosen_dir = cat.folder.clone().unwrap_or(dir);
+                    let cat_id = cat.id.clone();
+                    let tname = parsed_name.clone().unwrap_or_default();
+                    let dir_go = chosen_dir.clone();
+                    let tname_del = tname.clone();
+                    check_existing_file_then(
+                        &chosen_dir,
+                        &tname,
+                        move |replace_path, cx| {
+                            start_one_file_torrent(file.clone(), Some(cat_id.clone()), dir_go.clone(), tname_del.clone(), replace_path, parsed_ok, cx);
+                        },
+                        |cx| cx.defer(|cx| crate::last_window::settle(cx, false)),
+                        cx,
+                    );
+                    return;
+                }
+                if ask_folder {
+                    let tname = parsed_name.clone().unwrap_or_default();
+                    let label = parsed_name
+                        .or_else(|| file.file_name().map(|n| n.to_string_lossy().into_owned()))
+                        .unwrap_or_default();
+                    ask_exists_then_folder(
+                        label,
+                        tname.clone(),
+                        dir,
+                        url_cat.map(|c| c.id),
+                        url_reason,
+                        std::rc::Rc::new(move |chosen, cat, replace, cx| {
+                            start_one_file_torrent(file.clone(), cat, chosen, tname.clone(), replace, parsed_ok, cx);
+                        }),
+                        std::rc::Rc::new(|cx| {
+                            if !crate::workspace::any_main_window(cx) && !standalone_window_open() {
+                                crate::last_window::settle(cx, false);
+                            }
+                        }),
+                        cx,
+                    );
+                    return;
+                }
+                let auto_cat = parsed_name.as_deref().and_then(|n| {
+                    let store = crate::hd_categories::load_arc();
+                    store.match_keyword(n).map(|(c, _)| c.clone()).or_else(|| store.match_extension(n).cloned())
+                });
+                let chosen_dir = auto_cat.as_ref().and_then(|c| c.folder.clone()).unwrap_or(dir);
+                let tname = parsed_name.unwrap_or_default();
+                let dir_go = chosen_dir.clone();
+                let tname_del = tname.clone();
+                let cat_id = auto_cat.map(|c| c.id);
+                check_existing_file_then(
+                    &chosen_dir,
+                    &tname,
+                    move |replace_path, cx| {
+                        start_one_file_torrent(file.clone(), cat_id.clone(), dir_go.clone(), tname_del.clone(), replace_path, parsed_ok, cx);
+                    },
+                    |cx| cx.defer(|cx| crate::last_window::settle(cx, false)),
+                    cx,
+                );
+            };
+            #[cfg(windows)]
+            if let Some(item) = bin_hit {
+                let is_part = item.name.to_ascii_lowercase().ends_with(".hdpart");
+                prompt_recycle_bin_match(
+                    item,
+                    is_part,
+                    |cx| cx.defer(|cx| crate::last_window::settle(cx, false)),
+                    start_torrent,
+                    |cx| cx.defer(|cx| crate::last_window::settle(cx, false)),
+                    cx,
+                );
+                return;
+            }
+            start_torrent(cx);
+        });
+    })
+    .detach();
 }
 
 pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
-    download_source_with_hash_and_category(source, None, None, dir, cx)
+    download_source_with_options_and_files(source, None, None, dir, false, false, None, cx)
 }
 
 /// Re-adds a previously downloaded torrent to HyperDownload without prompting so it verifies existing files and resumes seeding.
@@ -2105,6 +4775,24 @@ pub fn resume_seeding_with_files(
 }
 
 fn download_source_with_hash_and_category(source: Source, sha256: Option<String>, initial_category: Option<String>, dir: PathBuf, cx: &mut gpui::App) {
+    download_source_with_options_and_files(source, sha256, initial_category, dir, false, false, None, cx)
+}
+
+fn download_source_with_options(source: Source, sha256: Option<String>, initial_category: Option<String>, dir: PathBuf, ask_dir: bool, skip_ask: bool, cx: &mut gpui::App) {
+    download_source_with_options_and_files(source, sha256, initial_category, dir, ask_dir, skip_ask, None, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_source_with_options_and_files(
+    source: Source,
+    sha256: Option<String>,
+    initial_category: Option<String>,
+    dir: PathBuf,
+    ask_dir: bool,
+    skip_ask: bool,
+    preselected_files: Option<Vec<usize>>,
+    cx: &mut gpui::App,
+) {
     let initial_follow = if let Source::Follow(ref g) = source {
         if !try_claim_follow(g) {
             return;
@@ -2127,6 +4815,20 @@ fn download_source_with_hash_and_category(source: Source, sha256: Option<String>
     let follow_guard = FollowGuard(initial_follow);
     // a torrent's file list is chosen in a window: the download's thread asks the window through this
     let (ask_tx, mut ask_rx) = futures::channel::mpsc::unbounded::<Ask>();
+    let (reveal_tx, mut reveal_rx) = futures::channel::mpsc::unbounded::<()>();
+    {
+        cx.spawn(async move |cx| {
+            use futures::StreamExt;
+            while reveal_rx.next().await.is_some() {
+                let _ = cx.update(|cx| {
+                    if brings_to_front(cx) {
+                        reveal_downloads(cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
     // a video of a torrent can be watched while it downloads: the card gets an "İzle" button (its id is known once it is made)
     let card = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let (watch_tx, mut watch_rx) = futures::channel::mpsc::unbounded::<(PathBuf, String, usize)>();
@@ -2157,7 +4859,7 @@ fn download_source_with_hash_and_category(source: Source, sha256: Option<String>
     cx.spawn(async move |cx| {
         use futures::StreamExt;
         while let Some((name, tdir, files, suggested, initial_cat, reply)) = ask_rx.next().await {
-            let _ = cx.update(|cx| choose_files(name, tdir, files, suggested, initial_cat, reply, cx));
+            let _ = cx.update(|cx| ask_files(name, tdir, files, suggested, initial_cat, reply, cx));
         }
     })
     .detach();
@@ -2191,14 +4893,26 @@ fn download_source_with_hash_and_category(source: Source, sha256: Option<String>
                 Err(Unavailable::NoAnswer(e)) => anyhow::bail!("{e}"),
             };
             let mut options = json!({ "dir": dir.display().to_string() });
+            if ask_dir {
+                options["hd-ask"] = json!("true");
+            }
+            if skip_ask {
+                options["hd-ask-files"] = json!("false");
+            }
             if let Some(h) = &sha256 {
                 options["checksum"] = json!(format!("sha-256={h}"));
+            }
+            if let Some(ref pre) = preselected_files
+                && !pre.is_empty()
+            {
+                let sel = pre.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",");
+                options["select-file"] = json!(sel);
             }
             let gid = match &source {
                 Source::Link(u) => rpc.call("aria2.addUri", vec![json!([u]), options]),
                 Source::TorrentFile(p) => {
                     let bytes = std::fs::read(p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-                    room_for_torrent(&bytes, None, &dir)?;
+                    room_for_torrent(&bytes, preselected_files.as_deref(), &dir)?;
                     rpc.call("aria2.addTorrent", vec![json!(base64(&bytes)), json!([]), options])
                 }
                 Source::Follow(g) => Ok(json!(g)),
@@ -2350,6 +5064,7 @@ fn download_source_with_hash_and_category(source: Source, sha256: Option<String>
                                 crate::hd_categories::assign_gid(&tracked_gid, chosen_cat.as_deref());
                                 let list: Vec<Value> = files.iter().map(|i| json!((i + 1).to_string())).collect();
                                 rpc.call("hd.choose", vec![json!(tracked_gid), json!(list), json!({ "dir": chosen_dir.display().to_string() })]).map_err(anyhow::Error::msg)?;
+                                let _ = reveal_tx.unbounded_send(());
                             }
                             None => {
                                 let _ = rpc.call("aria2.remove", vec![json!(tracked_gid)]);
@@ -2467,6 +5182,9 @@ fn download_source_with_hash_and_category(source: Source, sha256: Option<String>
             {
                 maybe_auto_extract(place, is_torrent, cat, cx);
             }
+            if !crate::workspace::any_main_window(cx) && !standalone_window_open() {
+                crate::last_window::settle(cx, false);
+            }
         })),
     );
     card.store(id, std::sync::atomic::Ordering::Release);
@@ -2529,6 +5247,7 @@ mod tests {
         assert_eq!(host["data"], json!("data-folder"));
         assert_eq!(host["rustyfiles"], json!("rustyfiles.exe"));
         // the add-on lets rustyfiles look at every download first, also when nothing is asked: a category may have its own folder
+        s.hd_ask_folder = false;
         let host = host_file(&s, data, None);
         assert_eq!((&host["askFirst"], &host["opensLinks"]), (&json!(true), &json!(true)));
         // none chosen: Windows' Downloads folder (or the data folder where Windows names none), never an empty text
@@ -2647,6 +5366,86 @@ mod tests {
         assert_eq!(find_duplicate_gid(&list, "https://example.com/done.zip"), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn recycle_bin_lookup_prefers_partial_file() {
+        let mk = |name: &str, dir: &str| rf_win::recycle::RecycleItem {
+            name: name.into(),
+            parsing_path: String::new(),
+            original_location: dir.into(),
+            size: 0,
+            deleted_ms: 0,
+            is_dir: false,
+        };
+        let dl = Path::new(r"C:\Users\me\Downloads");
+        let items = vec![
+            mk("game.zip", r"C:\Users\me\Desktop"),
+            mk("game.zip.hdpart", r"C:\Users\me\Downloads"),
+            mk("game.zip", r"C:\Users\me\Downloads"),
+        ];
+        // With state file: prefers .hdpart in the matching folder.
+        assert_eq!(find_in_recycle_bin(&items, "GAME.ZIP", dl, true, true), Some(1));
+        // Without state file: skips dead .hdpart and matches exact file in the same folder.
+        assert_eq!(find_in_recycle_bin(&items, "game.zip", dl, true, false), Some(2));
+        // Different folder does not match.
+        assert_eq!(find_in_recycle_bin(&items[..1], "game.zip", dl, true, true), None);
+        assert_eq!(find_in_recycle_bin(&items, "other.zip", dl, true, true), None);
+        // The resume data went to the bin with it: of the two, the one deleted with it.
+        let mut binned = items.clone();
+        binned.push(rf_win::recycle::RecycleItem { deleted_ms: 900, ..mk("game.zip.hdpart.json", r"C:\Users\me\Downloads") });
+        binned.push(rf_win::recycle::RecycleItem { deleted_ms: 1, ..mk("game.zip.hdpart.json", r"C:/Users/me/Downloads/") });
+        assert_eq!(find_in_recycle_bin(&binned, "game.zip", dl, true, false), Some(1));
+        assert_eq!(find_in_recycle_bin(&binned, "game.zip", dl, false, false), Some(2), "a torrent has no such file");
+        assert_eq!(super::resume_data_in_bin(&binned, &items[1]).unwrap().deleted_ms, 1);
+        assert_eq!(super::target_of_part(&items[1]), Some(dl.join("game.zip")));
+        assert_eq!(super::target_of_part(&items[2]), None);
+    }
+
+    #[test]
+    fn torrent_info_name_parses_bencode_safely() {
+        let b = b"d8:announce10:http://a/x4:infod6:lengthi123e4:name11:Ubuntu.24.0ee";
+        assert_eq!(torrent_info_name(b).as_deref(), Some("Ubuntu.24.0"));
+        assert_eq!(torrent_info_name(b"garbage"), None);
+        let utf = b"d4:infod4:name5:plain10:name.utf-87:foo.mkvee";
+        assert_eq!(torrent_info_name(utf).as_deref(), Some("foo.mkv"));
+        let multi = b"d4:infod5:filesld6:lengthi10e4:pathl5:a.mkveed6:lengthi20e4:pathl5:b.mkveee4:name4:Showee";
+        let (name, files) = torrent_file_list(multi).unwrap();
+        assert_eq!(name, "Show");
+        assert_eq!(files, vec![("a.mkv".to_string(), 10), ("b.mkv".to_string(), 20)]);
+        let (sname, sfiles) = torrent_file_list(b).unwrap();
+        assert_eq!(sname, "Ubuntu.24.0");
+        assert_eq!(sfiles, vec![("Ubuntu.24.0".to_string(), 123)]);
+        assert_eq!(torrent_file_list(b"garbage"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_folder_dialog_opens_with_the_category_that_fits() {
+        use crate::hd_categories::{Category, Store};
+        let docs = Category { id: "d".into(), folder: Some("C:/Docs".into()), extensions: vec!["pdf".into()], ..Default::default() };
+        let site = Category { id: "s".into(), ..Default::default() };
+        let mut store = Store { categories: vec![docs, site], ..Default::default() };
+        let start = |store: &Store, name: &str, given: Option<&str>| {
+            let (cat, _, dir) = super::save_dialog_start(store, name, Path::new("C:/In"), given.map(Into::into), None);
+            (cat, dir)
+        };
+        assert_eq!(start(&store, "a.pdf", None), (Some("d".into()), PathBuf::from("C:/Docs")));
+        // the site's category goes before the file type, and has no folder of its own
+        assert_eq!(start(&store, "a.pdf", Some("s")), (Some("s".into()), PathBuf::from("C:/In")));
+        assert_eq!(start(&store, "a.xyz", None), (None, PathBuf::from("C:/In")));
+        store.last_category = Some("d".into());
+        assert_eq!(start(&store, "a.xyz", None), (Some("d".into()), PathBuf::from("C:/Docs")));
+    }
+
+    #[test]
+    fn an_unfinished_file_goes_to_the_bin_with_its_resume_data() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(super::with_resume_data(vec![p("a.iso.hdpart"), p("b.txt")], |_| true), [p("a.iso.hdpart"), p("b.txt"), p("a.iso.hdpart.json")]);
+        // chosen already, or not there
+        assert_eq!(super::with_resume_data(vec![p("a.iso.hdpart"), p("a.iso.hdpart.json")], |_| true).len(), 2);
+        assert_eq!(super::with_resume_data(vec![p("a.iso.hdpart")], |_| false).len(), 1);
+    }
+
     #[test]
     fn a_pasted_link_finds_its_category_by_site_then_by_file_type() {
         let mut store = crate::hd_categories::Store::default_seeded();
@@ -2657,6 +5456,31 @@ mod tests {
         let music = store.categories.iter_mut().find(|c| c.id == "music").unwrap();
         music.urls.push("example.com".into());
         assert_eq!(of(&store, "https://example.com/a/film.mkv").as_deref(), Some("music"), "the site comes before the file type");
+    }
+
+    #[test]
+    fn a_restore_stays_on_the_bins_own_drive() {
+        let at = |a: &str, b: &str| same_drive(Path::new(a), Path::new(b));
+        assert!(at("C:/Users/me/a.zip", "c:/$Recycle.Bin/S-1/$RA.zip"));
+        assert!(!at("D:/a.zip", "C:/$Recycle.Bin/S-1/$RA.zip"));
+        assert!(!at("C:/Users/../Windows/a.dll", "C:/$Recycle.Bin/S-1/$RA.dll"));
+        assert!(!at("//server/share/a.zip", "//server/share/$RA.zip"));
+    }
+
+    #[test]
+    fn a_torrent_of_one_file_does_not_write_into_another_file_of_that_name() {
+        let dir = std::env::temp_dir().join(format!("rf-hd-one-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(folder_for_one_file(&dir, "film.mkv"), dir);
+        std::fs::write(dir.join("film.mkv"), b"mine").unwrap();
+        assert_eq!(folder_for_one_file(&dir, "film.mkv"), dir.join("film (1)"));
+        std::fs::create_dir(dir.join("film (1)")).unwrap();
+        assert_eq!(folder_for_one_file(&dir, "film.mkv"), dir.join("film (2)"));
+        // the file to replace is not the one in the way: nothing is touched
+        recycle_replaced(Some(dir.join("other.mkv")), &dir, "film.mkv");
+        assert_eq!(std::fs::read(dir.join("film.mkv")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2671,6 +5495,19 @@ mod tests {
         drop(g1);
         assert!(!is_following(gid), "releasing guard frees GID for future tracking");
         assert!(g2.claim(gid));
+    }
+
+    #[test]
+    fn existing_file_conflict_detects_regular_files_only() {
+        let dir = std::env::temp_dir().join(format!("rf-hd-exist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(existing_file_conflict(&dir, "movie.mkv"), None);
+        std::fs::write(dir.join("movie.mkv"), b"data").unwrap();
+        assert_eq!(existing_file_conflict(&dir, "movie.mkv"), Some(dir.join("movie.mkv")));
+        assert_eq!(existing_file_conflict(&dir, "movie.mkv.hdpart"), None);
+        assert_eq!(existing_file_conflict(&dir, "magnet"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
