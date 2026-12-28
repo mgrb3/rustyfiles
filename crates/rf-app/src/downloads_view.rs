@@ -5691,6 +5691,7 @@ fn show_done_menu(
         // Always use the parent directory so wrapped folder torrents (`Downloads\Show`) resume in `Downloads`
         // instead of re-downloading into `Downloads\Show\Show`.
         let dir = e.path.parent().map(PathBuf::from).unwrap_or_default();
+        let kept = e.path.clone();
         let cat = cached_cat.clone();
         items.push(Item::action(t!("Paylaşımı sürdür"), icon(L::Upload), move |_, cx| {
             let d = if dir.as_os_str().is_empty() {
@@ -5698,7 +5699,7 @@ fn show_done_menu(
             } else {
                 dir.clone()
             };
-            crate::hyperdownload::resume_seeding(src.clone(), d, cat.clone(), cx);
+            crate::hyperdownload::resume_seeding(src.clone(), kept.clone(), d, cat.clone(), cx);
         }));
     }
     let has_url = !multi && !e.source.is_empty() && !is_gid(&e.source) && crate::hyperdownload::is_link(&e.source);
