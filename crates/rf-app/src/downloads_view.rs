@@ -231,8 +231,9 @@ fn fetch(rpc: &Option<Rpc>, allow_autostart: bool, expanded: &[String]) -> (Opti
     let next = crate::hyperdownload::running()
         .or_else(|| (allow_autostart && crate::hyperdownload::has_unfinished_jobs()).then(|| crate::hyperdownload::connect().ok()).flatten());
     let Some(r) = next else { return (None, None) };
-    let list = list_of(&r, expanded).unwrap_or_default();
-    (Some(r), Some(list))
+    // (no answer to the list is not an empty one: the page keeps what it shows)
+    let list = list_of(&r, expanded);
+    (Some(r), list)
 }
 
 /// `None` when it does not answer: a list with a part missing would look as if downloads had gone.
@@ -866,6 +867,7 @@ impl DownloadsView {
                     })
                     .await;
                 let reload = this.update(cx, |v, cx| {
+                    let live = if live.is_none() && rpc.is_some() { v.live.clone() } else { live };
                     v.rpc = rpc;
                     if limits_new {
                         cx.notify();
@@ -1486,8 +1488,7 @@ impl DownloadsView {
     /// progress, undo and the open folders behave as in every other view. Rows whose file is gone already just leave the list.
     fn delete_done(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         // (what the last look at the disk found: no file check on the interface thread)
-        let there = |p: &PathBuf| self.history.iter().position(|e| &e.path == p).and_then(|i| self.there.get(i).copied()).unwrap_or(true);
-        let (paths, gone): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(there);
+        let (paths, gone): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| self.is_there(p));
         if !gone.is_empty() {
             cx.background_executor().spawn(async move { hd_history::forget_many(&gone) }).detach();
         }
@@ -2273,6 +2274,11 @@ impl DownloadsView {
             })
             .detach();
         cx.notify();
+    }
+
+    /// Whether a finished download's file was still there when the page last looked.
+    fn is_there(&self, path: &std::path::Path) -> bool {
+        self.history.iter().position(|e| e.path == path).and_then(|i| self.there.get(i).copied()).unwrap_or(true)
     }
 
     fn move_seeding_to_folder(&mut self, d: Live, cx: &mut Context<Self>) {
@@ -5639,6 +5645,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
     .detach();
 }
 
+/// `there`: any of the selected files is still on the disk, as last looked at in the background (a sleeping drive held the window up).
 fn show_done_menu(
     e: Entry,
     selected_paths: Vec<PathBuf>,
@@ -5666,7 +5673,7 @@ fn show_done_menu(
             cx.defer(move |cx| crate::workspace::show_in_folder_from(from, &file, cx));
         }));
     }
-    if (!multi && there) || (multi && target_paths.iter().any(|p| p.exists())) {
+    if there {
         let move_list = target_paths.clone();
         let entry_for_seed = e.clone();
         let me_mv = me_ctx.clone();
@@ -5837,7 +5844,7 @@ fn show_done_menu(
     if !items.is_empty() {
         items.push(Item::Separator);
     }
-    if (!multi && there) || (multi && target_paths.iter().any(|p| p.exists())) {
+    if there {
         let del_list = target_paths.clone();
         let me_del = me_ctx.clone();
         items.push(Item::action(t!("Geri dönüşüm kutusuna taşı"), icon(L::Trash), move |window, cx| {
@@ -5887,7 +5894,7 @@ fn done_row(
         })
         .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
-            let (sel_paths, cats_menu, cached_cat) = m_ctx
+            let (sel_paths, any_there, cats_menu, cached_cat) = m_ctx
                 .update(cx, |v, cx| {
                     if !v.selected_done.contains(&p_ctx) {
                         v.selected.clear();
@@ -5899,10 +5906,11 @@ fn done_row(
                     }
                     let paths = v.visible_done_paths().into_iter().filter(|p| v.selected_done.contains(p)).collect::<Vec<_>>();
                     let cat = ctx_entry.category.clone().or_else(|| v.cat_store.for_path(&p_ctx).map(|c| c.id.clone()));
-                    (paths, v.cat_store.categories.clone(), cat)
+                    let any_there = paths.iter().any(|p| v.is_there(p));
+                    (paths, any_there, v.cat_store.categories.clone(), cat)
                 })
-                .unwrap_or_else(|_| (vec![p_ctx.clone()], Vec::new(), None));
-            show_done_menu(ctx_entry.clone(), sel_paths, there, cats_menu, cached_cat, m_ctx.clone(), ev.position, window, cx);
+                .unwrap_or_else(|_| (vec![p_ctx.clone()], there, Vec::new(), None));
+            show_done_menu(ctx_entry.clone(), sel_paths, any_there, cats_menu, cached_cat, m_ctx.clone(), ev.position, window, cx);
         })
         .when(there, |d| d.on_click(move |ev, _, cx| {
             if ev.click_count() >= 2 {
