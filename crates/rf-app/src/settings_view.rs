@@ -632,10 +632,10 @@ fn no_results(p: &Palette, s: &Settings, all: &[Found], query: &str) -> Vec<AnyE
                         h_flex()
                             .min_h(px(44.))
                             .px_4()
+                            .py_2()
                             .gap_4()
                             .items_center()
-                            .child(div().flex_1().min_w_0().whitespace_normal().text_sm().child(crate::settings_keys::title_now(&all[i].title, s)))
-                            .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(all[i].sub))),
+                            .child(words_and_place(p, div().whitespace_normal().text_sm().child(crate::settings_keys::title_now(&all[i].title, s)), all[i].sub)),
                     )
                     .into_any_element(),
             );
@@ -1397,6 +1397,23 @@ pub(crate) const WORDS_MIN: f32 = 120.0;
 /// the row is too narrow for both (the row is a wrapping one). It is never wider than the row.
 pub(crate) fn beside(control: AnyElement) -> Div {
     h_flex().flex_shrink_0().max_w_full().ml_auto().child(control)
+}
+
+/// The words of a row that leads to another page, and where that page is: the place stands at the right end, and goes under the words
+/// when the row is too narrow for both.
+///
+/// WHY: the place kept its width and the words were what gave way, so in a narrow window a title stood letter under letter, as the
+/// cards' titles did ([`WORDS_MIN`]). The place is never wider than the row: in some languages it alone is longer than that.
+fn words_and_place(p: &Palette, words: Div, to: Sub) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y(space::XXS)
+        .items_center()
+        .child(words.flex_1().min_w(px(WORDS_MIN)))
+        .child(div().flex_shrink_0().max_w_full().text_xs().text_color(p.text_secondary).child(path_text(to)))
 }
 
 pub(crate) fn card_body(p: &Palette, icon: L, title: SharedString, desc: Option<SharedString>, control: Option<AnyElement>) -> Div {
@@ -2446,8 +2463,7 @@ fn related_rows(p: &Palette, sub: Sub) -> Vec<AnyElement> {
                         .gap_4()
                         .items_center()
                         .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(div().flex_1().min_w_0().text_sm().child(shown))
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                        .child(words_and_place(p, div().text_sm().child(shown), to))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),
@@ -4520,6 +4536,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
         .rounded(px(12.))
         .border_1()
         .border_color(transparent_black())
+        .key_context(crate::actions::SLIDER_CTX)
         .track_focus(&focus)
         .focus(|s| s.border_color(p.accent))
         // (the probe records where the slider is; the mouse events do not carry the element's box)
@@ -4539,7 +4556,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.accent).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.accent).w(relative(frac))),
         )
         .child(
             // The thumb's lane is the slider's inner width less one thumb, and the thumb sits at a share of it. Measured from the
@@ -4579,7 +4596,7 @@ pub(crate) fn slider_for(spec: SliderSpec, p: &Palette, value: u8, focus: FocusH
                 apply_drag(slider_position_at(f32::from(e.event.position.x), f32::from(b.left()), f32::from(b.size.width), thumb_w, max), cx);
             }
         })
-        // (captured, so the arrows reach the slider before the file list's own shortcuts do)
+        // (the arrows get here only because `actions::SLIDER_CTX` keeps them from the file list's shortcuts)
         .capture_key_down({
             let get = spec.get.clone();
             let big = spec.big;
@@ -4640,7 +4657,7 @@ pub(crate) fn slider_frozen(p: &Palette, value: u8, max: u8) -> AnyElement {
                 .h(px(4.))
                 .rounded_full()
                 .bg(p.pressed)
-                .child(div().h_full().rounded_full().bg(p.text_secondary).w(relative(frac))),
+                .child(crate::rtl::from_the_left(div()).h_full().rounded_full().bg(p.text_secondary).w(relative(frac))),
         )
         .child(
             div().absolute().top(px(3.)).left_0().right(px(THUMB)).h(px(THUMB)).child(
@@ -5375,7 +5392,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         "bg-opacity",
                         &pp,
                         (opacity * 100.).round() as u32,
-                        vec![(10, "%10".into()), (20, "%20".into()), (35, "%35".into()), (50, "%50".into())],
+                        [10u32, 20, 35, 50].map(|v| (v, crate::i18n::pct(v as f32).into())).to_vec(),
                         |s, v| s.background_opacity = v as f32 / 100.,
                     ),
                 ),
@@ -5620,6 +5637,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Önizlemede iki dosyayı karşılaştır"),
         Some(t!("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir")),
         sw("preview-compare", p, s.preview_compare, |s, v| s.preview_compare = v),
+    )));
+    #[cfg(windows)]
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::Images,
+        t!("Sonraki JPEG fotoğrafı önceden yükle"),
+        Some(t!("Önizleme panelinde fotoğraflara göz atarken ilerlediğiniz yöndeki komşu JPEG'i önceden hazırlar")),
+        sw("preview-prefetch-jpeg", p, s.preview_prefetch_jpeg, |s, v| s.preview_prefetch_jpeg = v),
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
@@ -6250,7 +6275,11 @@ fn confirm_apply_layout(window: &mut Window, cx: &mut App) {
         crate::prompt::notice(t!("Her klasöre uygula"), t!("Kendi düzenini hatırlayan bir klasör yok: her klasör buradaki varsayılanlarla açılıyor.").to_string(), window, cx);
         return;
     }
-    let message = t!("Kendi düzenini hatırlayan {n} klasör onu unutur ve yeniden açılınca buradaki düzeni, boyutları, sıralamayı ve gruplamayı alır. Sütunları kalır.").replace("{n}", &n.to_string());
+    let message = crate::organizer::plural(
+        n,
+        t!("Kendi düzenini hatırlayan 1 klasör onu unutur ve yeniden açılınca buradaki düzeni, boyutları, sıralamayı ve gruplamayı alır. Sütunları kalır."),
+        t!("Kendi düzenini hatırlayan {n} klasör onu unutur ve yeniden açılınca buradaki düzeni, boyutları, sıralamayı ve gruplamayı alır. Sütunları kalır."),
+    );
     crate::prompt::show(
         t!("Her klasöre uygula"),
         Some(message),
@@ -6920,6 +6949,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Adres çubuğunda klasörlerin gerçek adları"),
         Some(t!("Yol, Windows'un çevirdiği adlar yerine diskteki adlarla gösterilir (Users, Documents…), programların ve komutların kullandığı gibi")),
         sw("addr-real", p, s.address_real_names, |s, v| s.address_real_names = v),
+    ));
+    v.push(card(
+        p,
+        L::ChevronRight,
+        t!("Adres çubuğunda ok yerine eğik çizgi"),
+        Some(t!("Klasörlerin arasında ok yerine / durur: C:/Users/Belgeler")),
+        sw("addr-slashes", p, s.address_slashes, |s, v| s.address_slashes = v),
     ));
     v.push(card(
         p,
@@ -8859,9 +8895,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         link_row(p, "export", L::Upload, t!("Ayarları dışa aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları dışa aktar"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Ayarları içe aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları içe aktar"), PickTarget::Import)),
         // (in the text editor chosen under Developer tools, as Edit (F4) does: it was always Notepad, issue 1138)
-        link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), Some(t!("settings.toml metin düzenleyicide açılır")), |_, cx| {
+        link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), Some(t!("settings.toml metin düzenleyicide açılır")), |window, cx| {
             if let Some(path) = settings::path() {
-                crate::workspace::edit_in_text_editor(vec![path], cx.global::<Settings>().text_editor_path.clone());
+                crate::workspace::edit_in_text_editor(vec![path], cx.global::<Settings>().text_editor_path.clone(), window, cx);
             }
         }),
     ]);
@@ -9529,14 +9565,13 @@ fn privacy(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         .gap_4()
                         .items_center()
                         .child(Icon::new(nav::info(to).icon).size(icon::MD).text_color(p.text_secondary))
-                        .child(
+                        .child(words_and_place(
+                            p,
                             v_flex()
-                                .flex_1()
-                                .min_w_0()
                                 .child(div().text_sm().whitespace_normal().child(title))
                                 .child(typography::CAPTION.apply(div()).whitespace_normal().text_color(p.text_secondary).child(state)),
-                        )
-                        .child(div().flex_shrink_0().text_xs().text_color(p.text_secondary).child(path_text(to)))
+                            to,
+                        ))
                         .child(Icon::new(L::ChevronRight).size(icon::SM).text_color(p.text_secondary)),
                 )
                 .into_any_element(),

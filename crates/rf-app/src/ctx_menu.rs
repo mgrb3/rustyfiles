@@ -789,7 +789,7 @@ impl FolderView {
         }
         if full && mp.create_shortcut && !in_archive {
             let link_items = items.to_vec();
-            v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, _| create_shortcuts(link_items.clone())));
+            v.push(Item::action(t!("Kısayol oluştur"), icon(L::Link), move |_, cx| create_shortcuts(link_items.clone(), cx)));
         }
         // in the normal menu too when several items in a plain folder are selected (issue 3041: the website names this command
         // but only the full menu showed it and Show more options holds the shell rows only)
@@ -1000,6 +1000,9 @@ impl FolderView {
         let extract_from = v.len();
         if mp.compress && !items.is_empty() && items.iter().all(|p| rf_archive::is_supported(p)) {
             v.push(extract_item(items, cx));
+        } else if mp.compress && in_archive && let Some(archive) = crate::archive_view::archive_of_all(items) {
+            // files and folders inside an open archive: only what is selected comes out (issue 6925)
+            v.push(extract_members_item(items, &archive, cx));
         }
         raise(&mut v, extract_from, &mut type_at);
         // in a tag's view: take that tag off here, without going to the item's folder (issue 469)
@@ -2405,6 +2408,27 @@ pub(crate) fn extract_item(items: &[PathBuf], cx: &App) -> Item {
     Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, move |_, cx| crate::status_center::extract_to(cx, list.clone(), to.clone()))
 }
 
+/// The "Çıkar" row for `items` inside `archive`, which is open like a folder: only they come out, beside the archive or into a folder
+/// chosen. They are copied out as F5 copies them, so names already there are asked about and a password is asked for.
+fn extract_members_item(items: &[PathBuf], archive: &std::path::Path, cx: &App) -> Item {
+    // (beside the archive, where "Buraya çıkar" puts the whole of it: the open place itself is inside the file)
+    let dir = archive.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+    let list = items.to_vec();
+    let here = move |_: &mut Window, cx: &mut App| crate::status_center::transfer(cx, Transfer::Copy, list.clone(), dir.clone());
+    let pick = items.to_vec();
+    let sub_items = vec![
+        Item::action(t!("Buraya çıkar"), icon(L::FolderDown), here.clone()),
+        Item::action(t!("Şuraya çıkar…"), icon(L::FolderSearch), move |_, cx| {
+            crate::status_center::copy_pick_titled(cx, pick.clone(), t!("Çıkarılacak klasör").to_string())
+        }),
+    ];
+    // (a click on the row extracts at once only with "Buraya çıkar" chosen in Settings: the other ways make a folder for a whole archive)
+    match cx.global::<crate::settings::Settings>().quick_extract {
+        crate::settings::QuickExtract::Here => Item::sub_click(t!("Çıkar"), icon(L::FolderOutput), sub_items, here),
+        _ => Item::sub(t!("Çıkar"), icon(L::FolderOutput), sub_items),
+    }
+}
+
 /// What a click on "Sıkıştır" makes: `None` when it only opens the submenu (or RAR is chosen and WinRAR is gone).
 pub(crate) fn quick_compress_format(q: crate::settings::QuickCompress) -> Option<Option<rf_archive::Format>> {
     use crate::settings::QuickCompress as Q;
@@ -2530,30 +2554,43 @@ pub(crate) fn open_terminal_on_click(d: PathBuf, m: &Modifiers) {
 }
 
 /// "<name> - Kısayol.lnk" next to each item (unique name), like Explorer's "Create shortcut"; "<name>.lnk" with Settings › Short names
-/// for new shortcuts.
-fn create_shortcuts(items: Vec<PathBuf>) {
+/// for new shortcuts. The first one that could not be made is told, as for a new folder.
+fn create_shortcuts(items: Vec<PathBuf>, cx: &mut App) {
+    let (tx, rx) = oneshot::channel();
     std::thread::spawn(move || {
         rf_win::shell::ensure_com();
+        let end = crate::ops::SHORTCUT_END;
         let mut made = Vec::new();
+        let mut failed = None;
         for target in items {
             let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else { continue };
             let base = crate::ops::short_shortcut_name(&target).unwrap_or_else(|| format!("{} - {}", name.to_string_lossy(), t!("Kısayol")));
-            let mut link = parent.join(format!("{base}.lnk"));
+            let mut link = parent.join(format!("{base}{end}"));
             let mut n = 2;
             while link.exists() {
-                link = parent.join(format!("{base} ({n}).lnk"));
+                link = parent.join(format!("{base} ({n}){end}"));
                 n += 1;
             }
             match rf_win::shortcut::create(&link, &target) {
                 Ok(()) => made.push(link),
-                Err(e) => log::warn!("shortcut: {e:#}"),
+                Err(e) => {
+                    log::warn!("shortcut {link:?}: {e:#}");
+                    failed.get_or_insert(e);
+                }
             }
         }
         // (Ctrl+Z takes them away, and does not undo the operation before them: see `paste_shortcuts`)
         if !made.is_empty() {
             crate::undo::push(crate::undo::UndoOp::CreatedAll { paths: made });
         }
+        let _ = tx.send(failed);
     });
+    cx.spawn(async move |cx| {
+        if let Ok(Some(e)) = rx.await {
+            crate::ops::tell_new_item_failed(e, cx);
+        }
+    })
+    .detach();
 }
 
 /// One of the user's own programs for a kind of file, and its icon when the shell gave one.
@@ -3348,6 +3385,12 @@ pub(crate) fn names_of_target(target: &ShellTarget) -> Vec<String> {
 /// Fills the "more" submenu of an open menu with the shell's items for `target` (sidebar,
 /// drives…); `me` receives "Rename" if the shell asks for it.
 pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTarget, me: Me, cx: &mut App) {
+    let inline = !cx.global::<crate::settings::Settings>().menu.shell_submenu;
+    // When shell extensions are listed inline, hold "more" back before `present_menu` runs (the popup waits up to
+    // `SHELL_WAIT` whenever a "more" row is present), so a slow shell never flashes "Show more options" first.
+    if inline && let Some(m) = menu.upgrade() {
+        m.update(cx, |m, _| m.hold_back("more"));
+    }
     let names = names_of_target(&target);
     let (tx, rx) = oneshot::channel();
     rf_win::sta::run_menu(move |owner| {
@@ -3368,8 +3411,15 @@ pub fn load_shell_more(menu: WeakEntity<fluent_menu::MenuView>, target: ShellTar
                     Pending::Failed
                 }
             };
+            let has_items = matches!(&pending, Pending::Ready(v) if !v.is_empty());
             if let Some(m) = menu.upgrade() {
-                m.update(cx, |m, cx| m.set_pending("more", pending, cx));
+                m.update(cx, |m, cx| {
+                    m.set_pending("more", pending, cx);
+                    // Settings: shell extensions listed in the menu itself, not in a submenu
+                    if inline && has_items {
+                        m.inline_pending("more", cx);
+                    }
+                });
             }
         });
     })

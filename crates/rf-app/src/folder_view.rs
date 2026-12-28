@@ -94,12 +94,18 @@ impl RenameInput {
         self.state().update(cx, |s, _| s.set_context_menu_enabled(enabled));
     }
 
-    fn render_single(&self, size: RenameSize, lift: Pixels) -> AnyElement {
+    fn render_single(&self, size: RenameSize) -> AnyElement {
         match self {
-            Self::Single(inp) => {
-                let field = size.single(crate::text_menu::input(inp).appearance(false)).mt(-lift);
-                field.into_any_element()
-            }
+            Self::Single(inp) => size.single(crate::text_menu::input(inp).appearance(false)).into_any_element(),
+            Self::Multi(inp) => rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, size, None, px(0.)).into_any_element(),
+        }
+    }
+
+    /// The field over a name that is centred in its row, `line` being the line height the row draws the name with. `lift` is only for
+    /// a tile's box, which stands here when the layout was changed while it was open.
+    fn render_in_row(&self, size: RenameSize, line: DefiniteLength, lift: Pixels) -> AnyElement {
+        match self {
+            Self::Single(inp) => size.in_row(crate::text_menu::input(inp).appearance(false), line).into_any_element(),
             Self::Multi(inp) => rf_ui::input::Textarea::rename(inp, crate::text_menu::show_at, size, None, lift).into_any_element(),
         }
     }
@@ -1768,6 +1774,9 @@ enum Msg {
     /// Where new items of the library being listed go (its file, the folder): known once the library is read, which the places do not
     /// do for a sidebar that shows no libraries.
     LibrarySave(PathBuf, PathBuf),
+    /// Linux: an unmounted block device (`/dev/...`) was mounted at this real mount point.
+    #[cfg(target_os = "linux")]
+    Mounted(PathBuf),
     Done(Result<usize, String>),
 }
 
@@ -2432,6 +2441,10 @@ pub struct FolderView {
     place_back: Option<(PathBuf, Pixels)>,
     /// Folder activated in Column view by clicking its empty space: skip the automatic selection of item 0 once it loads (issue 857).
     col_no_autoselect: Option<PathBuf>,
+    /// Last rendered next column, as (parent folder, child folder). Clicking a column's empty space clears
+    /// the selection on purpose (issue 857), which would otherwise leave the right-hand column with nothing
+    /// to show; keep that column when the parent folder is unchanged.
+    col_blank_next: Option<(PathBuf, PathBuf)>,
     /// Where the list stood in the folders left lately (a Discord report, 2026-11-28: "When you navigate back up from a subfolder ...
     /// the window does not return to the folder; instead, it jumps to the bottom or to the top"). Back and Up give it back to the
     /// folder they return to (`col_carry`), so the list is where it was, with the folder one came out of selected in it.
@@ -2986,6 +2999,7 @@ impl FolderView {
             col_carry: None,
             place_back: None,
             col_no_autoselect: None,
+            col_blank_next: None,
             scroll_memory: Vec::new(),
             fold_memory: Default::default(),
             fold_back: None,
@@ -3651,18 +3665,17 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(inp.render_single(RenameSize::label(list_text), px(RENAME_TEXT_LIFT)))
+                    .child(inp.render_in_row(RenameSize::label(list_text), phi(), px(TILE_RENAME_LIFT)))
                     .into_any_element(),
                 None => div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .text_ellipsis()
                     .whitespace_nowrap()
                     .when_some(name_colors.as_ref().and_then(|c| c.of(e)), |d, c| d.text_color(c))
                     .when(dim, |d| d.opacity(0.6))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                    .child(crate::rtl::display_text(&self.row_label(e, ext, self.renamed.as_ref())))
+                    .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(&self.row_label(e, ext, self.renamed.as_ref()))))
                     .into_any_element(),
             };
             out.push(
@@ -3796,7 +3809,22 @@ impl FolderView {
                 Some((d.clone(), rf_core::history::display_name(child)))
             })
             .collect();
-        let next_dir = self.cursor_entry().filter(|&ei| self.entries[ei as usize].is_dir()).and_then(|ei| self.path_of(ei));
+        let cursor_next = self.cursor_entry().filter(|&ei| self.entries[ei as usize].is_dir()).and_then(|ei| self.path_of(ei));
+        // Clicking a column's empty space deliberately leaves nothing selected (issue 857), so
+        // `cursor_next` alone would make the right-hand column vanish. Keep the last shown child
+        // folder while the current folder is unchanged.
+        // (nothing selected, that is: beside a selected file no folder's column stands)
+        let nothing_selected = self.cursor_entry().is_none();
+        let next_dir = cursor_next.clone().or_else(|| {
+            self.col_blank_next
+                .as_ref()
+                .filter(|_| nothing_selected)
+                .filter(|(parent, _)| Some(parent.as_path()) == cur.as_deref())
+                .map(|(_, child)| child.clone())
+        });
+        if let (Some(c), Some(n)) = (cur.as_ref(), cursor_next.as_ref()) {
+            self.col_blank_next = Some((c.clone(), n.clone()));
+        }
         for (d, _) in &ancestors {
             self.ensure_column(d.clone(), cx);
         }
@@ -4343,6 +4371,10 @@ impl FolderView {
             self.ask_overlays(cx);
         }
         let index = *self.overlays.as_ref()?.get(&*self.entries.get(ei as usize)?.name)?;
+        // (Windows' own shortcut arrow comes this way for `.lnk` files: issue 4507)
+        if crate::settings::shortcut_arrows_hidden() && rf_win::overlays::is_shortcut_arrow(index) {
+            return None;
+        }
         let device = ((f32::from(overlay_box(size)) * 2.0) as u32).max(32);
         self.images.update(cx, |c, cx| c.overlay(index, device, cx))
     }
@@ -4384,7 +4416,8 @@ impl FolderView {
         // button it stayed on the screen over the other folder (Discord, 2026-12-10)
         crate::hover_tip::dismiss(cx);
         // every folder landed on (navigating, Back/Forward, a refresh) is remembered for the palette's folder search
-        if self.location().cloud_address().is_none() {
+        let is_unmounted_dev = cfg!(target_os = "linux") && self.location().path().is_some_and(|p| p.starts_with("/dev/"));
+        if self.location().cloud_address().is_none() && !is_unmounted_dev {
             crate::folder_history::record(self.location());
         }
         // (Home lists the recent items, which the places read later in a start that opens a folder: see `Places::first_recent`)
@@ -5311,18 +5344,39 @@ impl FolderView {
                             all.extend(b.iter().cloned());
                             let _ = tx2.unbounded_send(Msg::Batch(b));
                         }),
-                        None => rf_win::list_dir(&path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
-                            // A soft reload keeps showing the previous listing until Done.
-                            // Build its replacement once and hand it over after sorting.
-                            if soft {
-                                deferred = true;
-                                all.extend(b);
+                        None => {
+                            #[cfg(target_os = "linux")]
+                            let list_path = if path.starts_with("/dev/") && !path.is_dir() {
+                                match rf_win::drives::mount(&path) {
+                                    Ok(Some(at)) => {
+                                        let _ = tx2.unbounded_send(Msg::Mounted(at.clone()));
+                                        at
+                                    }
+                                    Ok(None) => path.clone(),
+                                    Err(e) => {
+                                        log::warn!("mount {}: {e:#}", path.display());
+                                        let _ = tx.unbounded_send(Msg::Done(Err(rf_win::ListError::NotReady.to_string())));
+                                        return;
+                                    }
+                                }
                             } else {
-                                all.extend(b.iter().cloned());
-                                let _ = tx2.unbounded_send(Msg::Batch(b));
-                            }
-                        })
-                        .map_err(|e| e.to_string()),
+                                path.clone()
+                            };
+                            #[cfg(not(target_os = "linux"))]
+                            let list_path = path.clone();
+                            rf_win::list_dir(&list_path, 512, &|| cancel.load(Ordering::Relaxed), &mut |b| {
+                                // A soft reload keeps showing the previous listing until Done.
+                                // Build its replacement once and hand it over after sorting.
+                                if soft {
+                                    deferred = true;
+                                    all.extend(b);
+                                } else {
+                                    all.extend(b.iter().cloned());
+                                    let _ = tx2.unbounded_send(Msg::Batch(b));
+                                }
+                            })
+                            .map_err(|e| e.to_string())
+                        }
                     },
                 };
                 // A network folder refused for want of a sign in (issue 2294 and issue 2587 for an admin share): Windows shows its
@@ -5423,6 +5477,14 @@ impl FolderView {
                     self.shell_items.extend(items);
                 }
                 Msg::ShellName(n) => self.shell_title = Some(n),
+                #[cfg(target_os = "linux")]
+                Msg::Mounted(at) => {
+                    self.history.replace_current(Location::Path(at));
+                    crate::folder_history::record(self.location());
+                    self.start_watch(cx);
+                    self.places.update(cx, |p, cx| p.refresh(cx));
+                    cx.notify();
+                }
                 Msg::ShellTrail(t) => self.shell_trail = t,
                 Msg::ShellAddress(a) => self.shell_address = Some(a),
                 Msg::Stage(s) => self.search_stage = Some(s),
@@ -5705,6 +5767,12 @@ impl FolderView {
                     }
                 }
                 Msg::Hits(..) | Msg::Shell(..) | Msg::ShellKept(..) | Msg::ShellName(_) | Msg::ShellTrail(_) | Msg::ShellAddress(_) | Msg::Stage(_) | Msg::LibrarySave(..) => {}
+                #[cfg(target_os = "linux")]
+                Msg::Mounted(at) => {
+                    self.history.replace_current(Location::Path(at));
+                    self.start_watch(cx);
+                    self.places.update(cx, |p, cx| p.refresh(cx));
+                }
                 // A server that does not answer has not become an empty folder: the hard load says what is wrong, or asks for the
                 // password, as it did when a paste read the folder again itself (issue 3412).
                 Msg::Done(Err(_)) if self.location().path().is_some_and(|p| rf_win::ftp::is_remote(p)) => {
@@ -7020,7 +7088,7 @@ impl FolderView {
     }
 
     /// The keyboard came to the list with Tab (issue 38): the item it is on (else the first selected) is brought into view; with
-    /// nothing selected the first item is selected, so the move of the keyboard can be seen.
+    /// nothing selected the first item is selected, so the move of the keyboard can be seen ([`entered_at`]).
     pub(crate) fn keyboard_entered(&mut self, cx: &mut Context<Self>) {
         // the bin page keeps its own rows and selection (issue 4440): Tab lands there and not on this list
         if matches!(self.location(), Location::RecycleBin) {
@@ -7032,15 +7100,13 @@ impl FolderView {
             return;
         }
         let vi = self.cursor.filter(|&c| c < self.visible.len()).or_else(|| self.visible.iter().position(|ei| self.selected.contains(ei)));
-        let vi = match vi {
-            Some(vi) => vi,
-            None => {
-                self.select_only(0);
-                0
-            }
-        };
+        let (vi, select) = entered_at(vi, self.tc_on);
+        if select {
+            self.select_only(vi);
+        }
         self.cursor = Some(vi);
-        self.focus_walk = false;
+        // (with Total Commander's keys the cursor is on an item that need not be marked: its outline shows where it is)
+        self.focus_walk = self.tc_on;
         self.reveal_item(vi);
         cx.notify();
     }
@@ -7963,7 +8029,7 @@ impl FolderView {
         // (a folder's size for a card, and for a tile with the size line on)
         let card_dir_size: Option<String> = ((style == GridStyle::Cards || (style == GridStyle::Tiles && crate::settings::tile_size_line()))
             && self.entries[ei as usize].is_dir()
-            && !self.location().path().is_some_and(crate::archive_view::is_browsable_path))
+            && self.location().path().is_none_or(crate::archive_view::folder_has_size))
         .then(|| self.path_of(ei))
         .flatten()
         .and_then(|path| {
@@ -8353,8 +8419,11 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    // (that line is centered in the box, a row's name sits 1 px higher)
-                    .child(inp.render_single(RenameSize::label(list_text), px(if cards { RENAME_TEXT_LIFT - 1. } else { RENAME_TEXT_LIFT })));
+                    .child(if cards {
+                        inp.render_in_row(RenameSize::label(list_text), px(CARD_NAME_LINE).into(), px(TILE_RENAME_LIFT - 1.))
+                    } else {
+                        inp.render_in_row(RenameSize::label(list_text), phi(), px(TILE_RENAME_LIFT))
+                    });
                 if cards {
                     // the card's other lines stay: without them the name jumped to the middle of the card (issue 4760)
                     v_flex().flex_1().min_w_0().gap(px(CARD_LINE_GAP)).child(name_box).children(facts.unwrap_or_default().into_iter().map(fact_line))
@@ -8387,7 +8456,7 @@ impl FolderView {
                         .min_w_0()
                         .gap(px(CARD_LINE_GAP))
                         // (with Explorer's measures the name is in the list's 12 px and not heavier, as Explorer's Content and Tiles views write it)
-                        .child(h_flex().w_full().gap_1().items_center().children(sync_mark).child(div().flex_1().min_w_0().map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm().font_weight(FontWeight::MEDIUM) }).line_height(px(CARD_NAME_LINE)).whitespace_nowrap().overflow_hidden().text_ellipsis().when_some(name_color, |d, c| d.text_color(c)).when(dim, |d| d.opacity(0.6)).on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).child(name_text.clone())))
+                        .child(h_flex().w_full().gap_1().items_center().children(sync_mark).child(div().flex_1().min_w_0().map(|d| if crate::settings::explorer_metrics() { d.text_size(px(12.)) } else { d.text_sm().font_weight(FontWeight::MEDIUM) }).line_height(px(CARD_NAME_LINE)).whitespace_nowrap().overflow_hidden().when_some(name_color, |d, c| d.text_color(c)).when(dim, |d| d.opacity(0.6)).on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true)).map(|d| crate::rtl::cut_name(d, name_text.clone()))))
                         .children(facts.unwrap_or_default().into_iter().map(fact_line)),
                 )
                 .children(mark),
@@ -8411,7 +8480,7 @@ impl FolderView {
                         .when_some(name_color, |d, c| d.text_color(c))
                         .when(dim, |d| d.opacity(0.6))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                        .child(div().min_w_0().overflow_hidden().text_ellipsis().child(crate::rtl::display_text(stem)))
+                        .child(crate::rtl::cut_name(div().min_w_0().overflow_hidden(), crate::rtl::display_text(stem)))
                         .when(!ext.is_empty(), |d| d.child(div().flex_shrink_0().child(ext.to_string())))
                 })
                 .children(mark),
@@ -8496,7 +8565,7 @@ impl FolderView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         // a press anywhere else applies the new name, as in Explorer (issue 180)
                         .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                        .child(inp.render_single(RenameSize::caption(), px(0.))),
+                        .child(inp.render_single(RenameSize::caption())),
                 )
             });
         // (a picture reads as any other item: its name, then what it is, its size and date)
@@ -9201,6 +9270,13 @@ impl FolderView {
             self.clear_reselect();
             self.place_back = self.col_scrolls.get(&dir).map(|h| (dir.clone(), h.0.borrow().base_handle.offset().y));
             self.col_no_autoselect = Some(dir.clone());
+            // Activating an ancestor column by clicking its empty space clears the selection;
+            // keep the folder that was shown to its right (the previous current folder).
+            if let Some(c) = self.current_dir()
+                && c.parent() == Some(dir.as_path())
+            {
+                self.col_blank_next = Some((dir.clone(), c));
+            }
             self.navigate(Location::Path(dir), cx);
         } else if !double {
             self.finish_col_pick(cx);
@@ -9937,7 +10013,7 @@ impl FolderView {
         if self.sort.key != SortKey::Size || !(self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything) {
             return;
         }
-        if self.location().path().is_some_and(crate::archive_view::is_browsable_path) {
+        if !self.location().path().is_none_or(crate::archive_view::folder_has_size) {
             return;
         }
         let dirs: Vec<PathBuf> = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
@@ -9954,6 +10030,9 @@ impl FolderView {
 
     /// The network half of `folder_sizes_here`: false on a network drive with "folder sizes on network" off.
     fn sizes_allowed_on_this_place(&self, cx: &App) -> bool {
+        if self.location().path().is_some_and(rf_win::ftp::is_remote) {
+            return false;
+        }
         let s = cx.global::<crate::settings::Settings>();
         if s.folder_sizes_on_network {
             return true;
@@ -10007,6 +10086,9 @@ impl FolderView {
     /// The command bar's button: every folder listed is measured, as its own "Calculate size" link would (again, when it had
     /// been).
     pub(crate) fn measure_all_folders(&mut self, cx: &mut Context<Self>) {
+        if self.location().path().is_some_and(rf_win::ftp::is_remote) {
+            return;
+        }
         let dirs: Vec<PathBuf> = (0..self.entries.len()).filter(|&i| self.entries[i].is_dir()).filter_map(|i| self.path_of(i as u32)).collect();
         for dir in dirs {
             self.measure_by_hand(dir, cx);
@@ -10257,6 +10339,20 @@ impl FolderView {
         self.preview_target().is_some()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn photo_neighbours(&self, selected: &Path) -> Option<[Option<Entry>; 2]> {
+        let row = self.cursor?;
+        let current = *self.visible.get(row)?;
+        if self.cursor_entry()? != current || self.path_of(current)? != selected { return None; }
+        Some([-1isize, 1].map(|delta| {
+            let index = *self.visible.get(row.checked_add_signed(delta)?)?;
+            let e = self.entries.get(index as usize)?;
+            if !prefetchable_jpeg(e)
+                || self.path_of(index)? != selected.parent()?.join(&*e.name) { return None; }
+            Some(e.clone())
+        }))
+    }
+
     /// Item shown in the preview pane.
     pub fn preview_target(&self) -> Option<(PathBuf, Entry)> {
         // Home: the recent item a click selected (issue 440)
@@ -10394,6 +10490,11 @@ impl FolderView {
         self.clear_reselect();
         self.place_back = self.col_scrolls.get(&dir).map(|h| (dir.clone(), h.0.borrow().base_handle.offset().y));
         self.col_no_autoselect = Some(dir.clone());
+        if let Some(c) = self.current_dir()
+            && c.parent() == Some(dir.as_path())
+        {
+            self.col_blank_next = Some((dir.clone(), c));
+        }
         self.bg_menu_after_load = Some((dir.clone(), window.window_handle()));
         self.navigate(Location::Path(dir), cx);
     }
@@ -12031,8 +12132,7 @@ impl FolderView {
         let a11y = window.is_a11y_active();
         // (with the style "column" the age has a column of its own and the rows stay plain)
         let heat_now = (prefs.heatmap && !heat_column(prefs)).then(now_ms);
-        // folders inside an archive have no size of their own to measure
-        let measurable = !self.location().path().is_some_and(crate::archive_view::is_browsable_path);
+        let measurable = self.location().path().is_none_or(crate::archive_view::folder_has_size);
         let folder_sizes = self.folder_sizes_here(cx) || prefs.folder_sizes_everything;
         let on_disk = prefs.folder_size_on_disk;
         let vis = self.visible_cols(cx);
@@ -12246,7 +12346,7 @@ impl FolderView {
                     }))
                     // a press anywhere else applies the new name, as in Explorer (issue 180)
                     .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.commit_rename_if_open(window, cx)))
-                    .child(inp.render_single(RenameSize::label(list_text), px(RENAME_TEXT_LIFT)))
+                    .child(inp.render_in_row(RenameSize::label(list_text), phi(), px(TILE_RENAME_LIFT)))
                     .into_any_element(),
                 None => {
                     let plain = div()
@@ -12254,11 +12354,10 @@ impl FolderView {
                         .flex_shrink(1.)
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_ellipsis()
                         .when_some(name_colors.as_ref().and_then(|c| c.of(e)), |d, c| d.text_color(c))
                         .when(dim, |d| d.opacity(0.6))
                         .on_mouse_down(MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, _, _| this.name_hit = true))
-                        .child(name.clone());
+                        .map(|d| crate::rtl::cut_name(d, name.clone()));
                     let plain = if names_only {
                         Self::name_target(plain, vi, ei, false, hover_select, hand, cx)
                     } else { plain.into_any_element() };
@@ -13435,6 +13534,12 @@ impl FolderView {
             let named: Vec<(String, &std::path::Path)> = pinned.iter().map(|f| (crate::places::pin_title(f, names), f.path.as_path())).collect();
             crate::places::pin_labels(&named)
         };
+        // the room for a name in one of these cards: the page's padding (p_6), the gaps (gap_3), the card's padding (p_3) and border
+        // off. All but the border grow with the text size.
+        let pin_name_w = {
+            let (rem, cols) = (window.rem_size(), f32::from(tile_cols(avail, 140., 220., 12.)));
+            ((self.content_width - rem * 3. - rem * 0.75 * (cols - 1.)) / cols - rem * 1.5 - px(2.)).floor()
+        };
         for (i, f) in pinned.into_iter().enumerate() {
             let path = f.path.clone();
             let menu_path = f.path.clone();
@@ -13455,7 +13560,20 @@ impl FolderView {
             pinned_grid = pinned_grid.child(
                 card(("pin", i).into())
                     .child(home_icon(picture.or(shell_icon), f.icon, 28., (!windows_file_explorer_theme).then_some(p.accent)))
-                    .child(div().text_sm().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(labels[i].clone()))
+                    // (a right-to-left name in lines of its own, as in the grid: GPUI's own wrapping put its end on the first line)
+                    .child(if crate::rtl::has_rtl(&labels[i]) {
+                        let style = window.text_style();
+                        let size = rems(0.875).to_pixels(window.rem_size());
+                        let width = |s: &str| {
+                            let text: SharedString = s.to_string().into();
+                            let run = style.to_run(text.len());
+                            window.text_system().shape_line(text, size, &[run], None).width
+                        };
+                        let lines = rtl_lines(&labels[i], pin_name_w, usize::MAX, &width);
+                        div().text_sm().children(lines.iter().map(|line| crate::rtl::at_start(div().whitespace_nowrap().overflow_hidden(), crate::rtl::display_text(line))))
+                    } else {
+                        crate::rtl::at_start(div().text_sm(), labels[i].clone())
+                    })
                     .when(picked(0, i, &path), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(path.clone(), ev, cx)))
                     // the sidebar's menu for the folder (Open in a new tab, Remove from the sidebar, …), as the drive tiles have it
@@ -13532,30 +13650,32 @@ impl FolderView {
                                 .gap_2()
                                 .items_center()
                                 .child(home_icon(pack_icon(cx, places::drive_icon_names(d.kind), 20.).or(shell_icon), places::drive_icon(&d), 20., (!windows_file_explorer_theme).then_some(p.text_secondary)))
-                                .child(
+                                .child(crate::rtl::at_start(
                                     div()
                                         .id(("drive-name", i))
                                         .min_w_0()
                                         .overflow_hidden()
                                         .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
-                                        .when(crate::i18n::active().is_rtl(), |d| d.flex()).child(full),
-                                ),
+                                        .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx)),
+                                    full,
+                                )),
                         )
                         .child(
                             div()
                                 .w(px(DL_BAR))
                                 .flex_shrink_0()
                                 .h(px(if cloud_mount { 24. } else { 14. }))
-                                .when(!cloud_mount, |bar| bar.bg(p.pressed).child(div().h_full().bg(bar_color).w(relative(frac))))
+                                .when(!cloud_mount && !d.no_media, |bar| bar.bg(p.pressed).child(div().h_full().bg(bar_color).w(relative(frac))))
                                 .when(cloud_mount, |bar| bar.text_color(p.text_secondary).child(t!("Bulut kotası için Google One’a bakın"))),
                         )
                         .child(sized(if !cloud_mount && d.total > 0 { format::size(d.total) } else { String::new() }))
-                        .child(sized(if !cloud_mount && d.total > 0 { format::size(d.free) } else { String::new() }).text_color(p.text_secondary))
+                        .child(sized(if d.no_media { if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") }.to_string() } else if !cloud_mount && d.total > 0 { format::size(d.free) } else { String::new() }).text_color(p.text_secondary))
                         .child(div().w(px(DL_FS)).flex_shrink_0().pl_2().whitespace_nowrap().text_color(p.text_secondary).child(d.fs.clone()))
                         // where the space goes, as its own tab, as on the card
-                        .child(
+                        .child(if d.no_media {
+                            div().size(px(24.)).flex_shrink_0().into_any_element()
+                        } else {
                             div()
                                 .id(("drive-usage", i))
                                 .size(px(24.))
@@ -13570,8 +13690,9 @@ impl FolderView {
                                     cx.stop_propagation();
                                     cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
                                 }))
-                                .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary)),
-                        )
+                                .child(Icon::new(L::ChartPie).size(icon::SM).text_color(p.text_secondary))
+                                .into_any_element()
+                        })
                         .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
                         .on_mouse_down(
@@ -13604,17 +13725,17 @@ impl FolderView {
                                         // the whole name on hover, as it is cut short when it does not fit
                                         let full: SharedString = crate::places::drive_name(&d).into();
                                         let tip = full.clone();
-                                        div()
+                                        let cell = div()
                                             .id(("drive-name", i))
                                             .text_sm()
                                             .min_w_0()
                                             .overflow_hidden()
                                             .text_ellipsis()
                                             .whitespace_nowrap()
-                                            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx))
-                                            .when(crate::i18n::active().is_rtl(), |d| d.flex()).child(full)
+                                            .tooltip(move |_, cx| rf_ui::tooltip::text(&tip, cx));
+                                        crate::rtl::at_start(cell, full)
                                     })
-                                    .when(!cloud_mount, |tile| tile.child(
+                                    .when(!cloud_mount && !d.no_media, |tile| tile.child(
                                         div()
                                             .h(px(6.))
                                             .w_full()
@@ -13632,28 +13753,39 @@ impl FolderView {
                                             .whitespace_nowrap()
                                             .text_xs()
                                             .text_color(p.text_secondary)
-                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(if cloud_mount { t!("Bulut kotası için Google One’a bakın").to_string() } else if d.total > 0 { crate::rtl::capacity_line(&format::size(d.free), t!("boş"), &format::size(d.total)) } else { String::new() }))
-                                            .when(!cloud_mount && d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
+                                            .child(div().min_w_0().overflow_hidden().text_ellipsis().child(if d.no_media {
+                                                let status = if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") };
+                                                if d.total > 0 { format!("{} · {}", format::size(d.total), status) } else { status.to_string() }
+                                            } else if cloud_mount {
+                                                t!("Bulut kotası için Google One’a bakın").to_string()
+                                            } else if d.total > 0 {
+                                                crate::rtl::capacity_line(&format::size(d.free), t!("boş"), &format::size(d.total))
+                                            } else {
+                                                String::new()
+                                            }))
+                                            .when(!cloud_mount && !d.no_media && d.total > 0, |r| r.child(div().flex_shrink_0().child(format!("{}%", (frac * 100.).round() as u32)))),
                                     ),
                             )
                             // where the space goes, as its own tab (the card itself opens the drive)
-                            .child(
-                                div()
-                                    .id(("drive-usage", i))
-                                    .size(px(28.))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme::RADIUS_SM)
-                                    .hover(|s| s.bg(p.hover))
-                                    .tooltip(|_, cx| rf_ui::tooltip::label(t!("Disk kullanımını göster"), cx))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.stop_propagation();
-                                        cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
-                                    }))
-                                    .child(Icon::new(L::ChartPie).size(icon::MD).text_color(p.text_secondary)),
-                            ),
+                            .when(!d.no_media, |c| {
+                                c.child(
+                                    div()
+                                        .id(("drive-usage", i))
+                                        .size(px(28.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(theme::RADIUS_SM)
+                                        .hover(|s| s.bg(p.hover))
+                                        .tooltip(|_, cx| rf_ui::tooltip::label(t!("Disk kullanımını göster"), cx))
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(usage_root.clone())))
+                                        }))
+                                        .child(Icon::new(L::ChartPie).size(icon::MD).text_color(p.text_secondary)),
+                                )
+                            }),
                     )
                     .when(picked(drive_tile.0, drive_tile.1, &root), |d| d.bg(p.selection).border_color(p.accent).child(home_reveal_probe(home_probe_view.clone())))
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.home_tile_click(root.clone(), ev, cx)))
@@ -13721,7 +13853,7 @@ impl FolderView {
                             .gap_3()
                             .items_center()
                             .child(home_icon(pack_icon(cx, &["multimedia-player", "drive-removable-media"], 28.), L::Usb, 28., Some(p.text_secondary)))
-                            .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(d.name)),
+                            .child(crate::rtl::at_start(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap(), d.name)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(loc.clone(), cx))),
             );
@@ -13737,7 +13869,7 @@ impl FolderView {
                             .gap_2()
                             .items_center()
                             .child(div().size(px(10.)).flex_shrink_0().rounded_full().bg(crate::tags::color(color)))
-                            .child(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(crate::i18n::td(&name))),
+                            .child(crate::rtl::at_start(div().flex_1().min_w_0().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap(), crate::i18n::td(&name))),
                     )
                     .child(div().text_xs().text_color(p.text_secondary).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(crate::i18n::items(count)))
                     .on_click(cx.listener(move |this, _, _, cx| this.navigate(Location::Tag(id), cx)))
@@ -13768,7 +13900,7 @@ impl FolderView {
                                 v_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(crate::rtl::display_text(&name)))
+                                    .child(crate::rtl::at_start(div().text_sm().overflow_hidden().text_ellipsis().whitespace_nowrap(), crate::rtl::display_text(&name)))
                                     .child(div().text_xs().text_color(p.text_secondary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(shown_target)),
                             ),
                     )
@@ -13889,17 +14021,11 @@ impl FolderView {
                         None if use_win => div().size(px(16.)).flex_shrink_0().into_any_element(),
                         picture => home_icon(picture, icons::icon_for(cat), 16., Some(theme::kind_color(cat, p.dark))),
                     })
-                    .child(div().w(px(260.)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when(crate::i18n::active().is_rtl(), |d| d.flex()).child(crate::rtl::display_text(&shown)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_color(p.text_tertiary)
-                            .when(crate::i18n::active().is_rtl(), |d| d.flex()).child(crate::rtl::display_path(&parent)),
-                    )
+                    .child(crate::rtl::at_start(div().w(px(260.)).flex_shrink_0().overflow_hidden().text_ellipsis().whitespace_nowrap(), crate::rtl::display_text(&shown)))
+                    .child(crate::rtl::at_start(
+                        div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_color(p.text_tertiary),
+                        crate::rtl::display_path(&parent),
+                    ))
                     .child(
                         div()
                             // (at least this wide: Arabic's "1023 ميغابايت" needs more and would be cut)
@@ -15669,7 +15795,7 @@ fn static_column(
                             .when(!on, |d| d.hover(|s| s.bg(hover)).text_color(pal.text_secondary))
                             .child(row_icons.render(&images, Some(&dir), e, None, cx))
                             .children(view.update(cx, |v, cx| v.side_sync_icon(&dir, e, &pal, cx)))
-                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().when_some(name_colors.as_ref().and_then(|c| c.of(e)), |d, c| d.text_color(c)).child(crate::rtl::display_text(&shown_name(e, ext))))
+                            .child(crate::rtl::cut_name(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().when_some(name_colors.as_ref().and_then(|c| c.of(e)), |d, c| d.text_color(c)), crate::rtl::display_text(&shown_name(e, ext))))
                             .when(is_dir, |d| d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(pal.text_tertiary)))
                             // the press is the row's: the list's background under the columns took it as a click on nothing and
                             // cleared the selection, which took this column away before the button came up, and the click was lost
@@ -15995,10 +16121,9 @@ fn focus_walk_fill(p: &Palette) -> Hsla {
     theme::wash(p.selection, p.accent, if p.dark { 0.16 } else { 0.12 })
 }
 
-/// How far the rename field is lifted: the field's line sat 2 px lower than the row drew the same name, so the
-/// name jumped down when F2 opened the box (issue 1146). Measured in Details (rows of 22 to 52 px), List and Columns.
-const RENAME_TEXT_LIFT: f32 = 2.;
-/// The same for the Grid's name box (smaller text, centred): measured 1 px (issue 1146, 1.1.4 still moved it down there).
+/// How far a tile's rename field is lifted when it stands in a row: its first line sat 2 px lower than the name (issue 1146).
+const TILE_RENAME_LIFT: f32 = 2.;
+/// How far the Grid's one-line name box is lifted (smaller text, centred): measured 1 px (issue 1146, 1.1.4 still moved it down there).
 const GRID_RENAME_LIFT: f32 = 1.;
 
 /// The empty strip between the rows of the details list and the list's right edge (the preview pane, the other pane, the window).
@@ -17439,6 +17564,13 @@ fn space_target(cursor: Option<usize>, len: usize) -> Option<usize> {
     Some(cursor.map_or(0, |c| c.min(last)))
 }
 
+/// The item the keyboard is on when Tab brings it to the list, and whether that item is selected: the one it was on (`at`) as it is,
+/// else the first one, selected. With Total Commander's keys (`tc_keys`) the selection is the marks, which F5, F6 and F8 act on, and
+/// only Insert, Space and the like set them: the cursor comes to the first item and marks nothing. Pure.
+fn entered_at(at: Option<usize>, tc_keys: bool) -> (usize, bool) {
+    at.map_or((0, !tc_keys), |vi| (vi, false))
+}
+
 /// Marks `ei`, or takes its mark off; the other marks stay. Pure.
 fn toggle_mark(selected: &mut HashSet<u32>, ei: u32) {
     if !selected.remove(&ei) {
@@ -17464,8 +17596,16 @@ fn cursor_outline(is_cursor: bool, marked: bool, marks: usize, walking: bool, tc
 
 #[cfg(test)]
 mod tc_marks_tests {
-    use super::{cursor_outline, space_target, toggle_all, toggle_mark};
+    use super::{cursor_outline, entered_at, space_target, toggle_all, toggle_mark};
     use std::collections::HashSet;
+
+    #[test]
+    fn tab_into_the_list_marks_nothing() {
+        assert_eq!(entered_at(None, true), (0, false), "the cursor alone comes to the first item");
+        assert_eq!(entered_at(Some(4), true), (4, false));
+        assert_eq!(entered_at(None, false), (0, true), "without these keys the first item is selected, as before");
+        assert_eq!(entered_at(Some(4), false), (4, false));
+    }
 
     #[test]
     fn star_marks_all_then_all_off() {
@@ -19713,3 +19853,25 @@ mod selection_summary_cache_tests {
 #[cfg(test)]
 #[path = "folder_view/tests/group_cache_tests.rs"]
 mod group_cache_tests;
+
+#[cfg(windows)]
+fn prefetchable_jpeg(e: &Entry) -> bool {
+    !e.is_dir() && !e.is_symlink() && !e.is_cloud_placeholder()
+        && (1..=32 << 20).contains(&e.size)
+        && (e.ext.eq_ignore_ascii_case("jpg") || e.ext.eq_ignore_ascii_case("jpeg"))
+}
+
+#[cfg(all(test, windows))]
+mod adjacent_tests {
+    use super::prefetchable_jpeg;
+    #[test]
+    fn jpeg_prefetch_skips_placeholders_and_large_files() {
+        use rf_core::{Entry, EntryKind};
+        let file = |name: &str, size, attrs| Entry::new(name, EntryKind::File, size, 0, 0, attrs);
+        assert!(prefetchable_jpeg(&file("a.JpEg", 32 << 20, 0)));
+        assert!(!prefetchable_jpeg(&file("a.jpg", (32 << 20) + 1, 0)));
+        assert!(!prefetchable_jpeg(&file("a.jpg", 1, 0x0040_0000)));
+        assert!(!prefetchable_jpeg(&file("a.png", 1, 0)));
+        assert!(!prefetchable_jpeg(&file("a.jpg", 0, 0)));
+    }
+}

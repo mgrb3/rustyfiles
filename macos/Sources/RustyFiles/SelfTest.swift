@@ -110,6 +110,17 @@ enum SelfTest {
         }
         check(buttonHit == true, "the privacy settings button receives hits above the file view")
 
+        let shut = root.appendingPathComponent("shut")
+        try? fm.createDirectory(at: shut, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0], ofItemAtPath: shut.path)
+        check(!BrowserWindowController.describe(FsError.PermissionDenied(path: shut.path), at: shut).needsAccess
+                && BrowserWindowController.describe(FsError.PrivacyDenied(path: shut.path), at: shut).needsAccess,
+              "Full Disk Access is offered for a folder macOS keeps private, not for one its permissions keep shut")
+        check(BrowserWindowController.isOutOfReach(shut.appendingPathComponent("inner"))
+                && !BrowserWindowController.isOutOfReach(root.appendingPathComponent("nope")),
+              "a typed path in a folder that can't be searched is told from one that is not there")
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shut.path)
+
         check(AppSettings.normalizedPackageExtension(" .APP ") == "app" && AppSettings.normalizedPackageExtension("xcodeproj") == "xcodeproj",
               "package extension entries normalize case and accept an optional leading dot")
         check([" ", ".", "..app", "bad/path", "app, bundle"].allSatisfy { AppSettings.normalizedPackageExtension($0) == nil },
@@ -319,6 +330,12 @@ enum SelfTest {
             check(Bookmark.iconChoices.count == 20 && missingIcons.isEmpty,
                   "every Bookmark.iconChoices entry resolves to a non-empty icon (issue 4065)")
         }
+        let sealed = root.appendingPathComponent("sealed")
+        try? fm.createDirectory(at: sealed, withIntermediateDirectories: true)
+        try? fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: sealed.path)
+        let sealedText = PreviewPane.containsText(sealed)
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sealed.path)
+        check(sealedText == String(localized: "Unknown"), "the preview pane does not say 0 items for a folder that can't be listed")
         check(GitRepo.isValidBranchName("feature/new-look") && !GitRepo.isValidBranchName("bad name")
               && !GitRepo.isValidBranchName("a..b") && !GitRepo.isValidBranchName("-x") && !GitRepo.isValidBranchName("x.lock"),
               "a branch name is checked as git does")
@@ -326,6 +343,10 @@ enum SelfTest {
         let tq = { (q: String) in TagQuery.eval(TagQuery.parse(TagQuery.expression(q) ?? ""), with: { tagged[$0] ?? [] }, all: { ["/a", "/b", "/c"] }) }
         check(tq("tag:red AND work") == ["/b"] && tq("tag:red OR work NOT done") == ["/a", "/b"] && tq("etiket:değil done") == ["/a", "/b"],
               "tag searches with AND, OR and NOT read left to right")
+        let coreErrors: [Error] = [
+            ArchiveError.Failed(message: "no"), FerryError.Io(message: "no"), FsError.Other(path: "/a", message: "no"),
+        ]
+        check(coreErrors.allSatisfy { $0.localizedDescription == "no" }, "an error of the Rust core is shown as its message")
         let held = root.appendingPathComponent("held.txt")
         try? "x".write(to: held, atomically: true, encoding: .utf8)
         let holder = Process()
@@ -646,6 +667,56 @@ enum SelfTest {
                     }
                     let failures = failed.withLock { $0 }
                     check(failures == 0 && leftInBin() == 0, "two deletes of the same items at once both finish (\(failures) failed, \(leftInBin()) left)")
+                    // 8c. an undo does what it can and says what it left: an item that is gone, and one whose old name is taken
+                    func at(_ path: String) -> URL { root.appendingPathComponent("undo/" + path) }
+                    func put(_ path: String, _ text: String) {
+                        try? fm.createDirectory(at: at(path).deletingLastPathComponent(), withIntermediateDirectories: true)
+                        fm.createFile(atPath: at(path).path, contents: Data(text.utf8))
+                    }
+                    func read(_ path: String) -> String? { try? String(contentsOf: at(path), encoding: .utf8) }
+                    func moves(_ steps: [(String, String)]) -> FileOp { .moves(steps.map { (from: at($0.0), to: at($0.1)) }) }
+                    for (path, text) in [("now/taken", "old"), ("now/free", "old"), ("was/taken", "new")] { put(path, text) }
+                    let back = moves([("now/gone", "was/gone"), ("now/taken", "was/taken"), ("now/free", "was/free")])
+                    let (inverse, missed) = FileOp.group([back, .trash([at("now")])]).perform()
+                    check(missed.map(\.url.lastPathComponent) == ["gone", "taken"] && read("was/free") == "old",
+                          "an undo puts back the items it can and names the others (\(missed.map(\.why)))")
+                    check(read("was/taken") == "new" && read("now/taken") == "old",
+                          "an undo overwrites nothing, and the folder of an item it left stays")
+                    _ = inverse.perform()
+                    check(read("now/free") == "old", "a redo moves the items the undo moved")
+                    // 8d. a bulk rename of 1 to 2, 2 to 3 and 3 to 4, with one of them locked: no temporary name stays or is told
+                    let steps = renamePlan(pairs: [("1", "2"), ("2", "3"), ("3", "4")].map { RenameStep(from: $0.0, to: $0.1) })
+                    let rename = moves(steps.map { ("chain/" + $0.from, "chain/" + $0.to) })
+                    for (n, files, left) in [("1", ["1=1", "3=2", "4=3"], ["1"]), ("2", ["1=1", "2=2", "3=3"], ["2", "1"])] {
+                        try? fm.removeItem(at: at("chain"))
+                        for n in ["1", "2", "3"] { put("chain/" + n, n) }
+                        try? fm.setAttributes([.immutable: true], ofItemAtPath: at("chain/" + n).path)
+                        let told = rename.perform().missed
+                        try? fm.setAttributes([.immutable: false], ofItemAtPath: at("chain/" + n).path)
+                        let names = (try? fm.contentsOfDirectory(atPath: at("chain").path).sorted()) ?? []
+                        let found = names.map { $0 + "=" + (read("chain/" + $0) ?? "") }
+                        check(found == files && told.map(\.url.lastPathComponent) == left && !told.contains { $0.why.contains(".tmp") },
+                              "a bulk rename with “\(n)” locked (\(found), \(told.map(\.why)))")
+                    }
+                    // 8e. New Folder with Selection, undone, and another folder has its name when it is redone
+                    put("picked/item", "i")
+                    let again = FileOp.group([moves([("picked/item", "item")]), .trash([at("picked")])]).perform().inverse
+                    put("picked/other", "o")
+                    check(again.perform().missed.count == 1 && read("item") == "i",
+                          "a redo puts nothing into another folder that has the name")
+                    try? fm.removeItem(at: at("picked"))
+                    check(again.perform().missed.isEmpty && read("picked/item") == "i", "a redo puts the items back once the name is free")
+                    // 8f. two items of one name moved with Replace: a was replaced by b, and is in the Trash (bin)
+                    for (path, text) in [("there/x", "b"), ("b/x", "new"), ("bin/a", "a"), ("bin/old", "old")] { put(path, text) }
+                    let replaced = [("there/x", "b/x"), ("bin/a", "there/x"), ("there/x", "a/x"), ("bin/old", "there/x")]
+                    _ = FileOp.group(replaced.map { moves([$0]) }).perform()
+                    check(read("there/x") == "b", "an undo puts no item in the place of another one of its name")
+                    _ = FileOp.group([moves([("bin/a", "there/x")]), .trash([at("there/x")]), moves([("bin/old", "there/x")])]).perform()
+                    check(read("there/x") == "b", "an undo sends no item to the Trash in place of one it could not put back")
+                    // 8g. New Folder with Selection, redone and undone, and an item in the folder can't go back
+                    for (path, text) in [("into/item", "mine"), ("home/item", "new")] { put(path, text) }
+                    _ = FileOp.group([moves([("into/item", "home/item")]), moves([("into", "bin/into")])]).perform()
+                    check(read("into/item") == "mine", "an undo sends no folder to the Trash with an item that could not go back")
                     // 9. the organizer: pictures into Pictures/, then ⌘Z brings them back
                     let inbox = root.appendingPathComponent("inbox")
                     try? fm.createDirectory(at: inbox, withIntermediateDirectories: true)
@@ -691,7 +762,7 @@ enum SelfTest {
                             ArchiveDrag.current = nil
                             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                                 check(fm.fileExists(atPath: d.appendingPathComponent("inner/note.txt").path), "a folder dragged out of an archive arrives whole")
-                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { finish(root) } } } } } } } } } } } } } } } } } }
+                                unreadable(root) { links(root) { inside(root) { symlinkBadge(root) { dualPaneMove(root) { closedWindowFreed(root) { besideName(root) { replacedPicture(root) { folderAlias(root) { ownFolderIcon(root) { listWheel(root) { hyperSearch(root) { columnsRows(root) { scrollBars(root) { dropOnPicture(root) { dropInGap(root) { showInOpenTab(root) { searchText(root) { foreignDropPromises(root) { finish(root) } } } } } } } } } } } } } } } } } } }
                             }
                         }
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -1881,6 +1952,100 @@ enum SelfTest {
             view.concludeDragOperation(drag)
         }
         if view.responds(to: #selector(NSView.draggingEnded(_:))) { view.draggingEnded(drag) }
+    }
+
+    /// ForeignDrop.PromiseCollector handles multi-file single-receiver promises (legacy
+    /// NSFilesPromisePboardType drags such as Cyberduck < 9.8), over-delivery, empty fileNames,
+    /// and mixed error/success callbacks without trapping on an unbalanced DispatchGroup (issue 6979).
+    private static func foreignDropPromises(_ root: URL, then done: @escaping () -> Void) {
+        let queue = OperationQueue()
+        queue.qualityOfService = .userInitiated
+
+        let u1 = root.appendingPathComponent("p1.txt")
+        let u2 = root.appendingPathComponent("p2.txt")
+        let u3 = root.appendingPathComponent("p3.txt")
+        let sampleError = CocoaError(.fileReadUnknown)
+
+        // Case 1: legacy single receiver delivering 3 promised files
+        var multiCalls = 0
+        var multiURLs: [URL] = []
+        var multiError: Error?
+        let multi = ForeignDrop.PromiseCollector { urls, err in
+            multiCalls += 1
+            multiURLs.append(contentsOf: urls)
+            multiError = multiError ?? err
+        }
+        queue.addOperation {
+            multi.record(url: u1, error: nil)
+            multi.record(url: u2, error: nil)
+            multi.record(url: u3, error: nil)
+        }
+        multi.expect(3)
+
+        // Case 2: over-delivery beyond expected count (1 expected, 3 callbacks)
+        var overCalls = 0
+        var overURLs: [URL] = []
+        var overError: Error?
+        let over = ForeignDrop.PromiseCollector { urls, err in
+            overCalls += 1
+            overURLs.append(contentsOf: urls)
+            overError = overError ?? err
+        }
+        queue.addOperation {
+            over.record(url: u1, error: nil)
+            over.record(url: u2, error: nil)
+            over.record(url: u3, error: nil)
+        }
+        over.expect(1)
+
+        // Case 3: empty fileNames (0 expected, 2 late callbacks)
+        var emptyCalls = 0
+        var emptyURLs: [URL] = []
+        var emptyError: Error?
+        let empty = ForeignDrop.PromiseCollector { urls, err in
+            emptyCalls += 1
+            emptyURLs.append(contentsOf: urls)
+            emptyError = emptyError ?? err
+        }
+        queue.addOperation {
+            empty.record(url: u1, error: nil)
+            empty.record(url: u2, error: nil)
+        }
+        empty.expect(0)
+
+        // Case 4: mixed error + success (2 expected, 1 error + 1 URL)
+        var mixedCalls = 0
+        var mixedURLs: [URL] = []
+        var mixedError: Error?
+        let mixed = ForeignDrop.PromiseCollector { urls, err in
+            mixedCalls += 1
+            mixedURLs.append(contentsOf: urls)
+            mixedError = mixedError ?? err
+        }
+        queue.addOperation {
+            mixed.record(url: u1, error: sampleError)
+            mixed.record(url: u2, error: nil)
+        }
+        mixed.expect(2)
+
+        let deadline = Date().addingTimeInterval(3)
+        func poll() {
+            let settled = multiURLs.count == 3 && overURLs.count == 3 && emptyURLs.count == 2 && mixedCalls >= 1
+            if settled || Date() >= deadline {
+                check(multiCalls == 1 && Set(multiURLs) == Set([u1, u2, u3]) && multiError == nil,
+                      "multi-file promise receiver batches all 3 files into one completion (issue 6979)")
+                check(overCalls == 3 && Set(overURLs) == Set([u1, u2, u3]) && overURLs.count == 3 && overError == nil,
+                      "promise receiver over-delivery forwards every extra file without crashing (issue 6979)")
+                check(emptyCalls == 2 && Set(emptyURLs) == Set([u1, u2]) && emptyError == nil,
+                      "promise receiver with empty fileNames still delivers late callbacks (issue 6979)")
+                check(mixedCalls == 1 && mixedURLs == [u2] && mixedError != nil,
+                      "promise receiver preserves both the first error and successful files (issue 6979)")
+                done()
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { poll() } }
+        }
+        poll()
     }
 
     private static func pump(until ready: () -> Bool, seconds: TimeInterval = 4) {

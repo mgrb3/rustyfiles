@@ -351,6 +351,7 @@ fn add_into_with(cx: &mut gpui::App, archive: PathBuf, inner: PathBuf, sources: 
         cx,
         title,
         move |t| {
+            sources.iter().chain([&started]).try_for_each(|p| rf_win::fileops::refuse_look_alike(p))?;
             writing(&started, true);
             let cancel = t.cancel.clone();
             let opts = options(&started);
@@ -577,6 +578,12 @@ pub fn is_browsable_path(p: &Path) -> bool {
     p.ancestors().any(is_browsable)
 }
 
+/// Whether the folder at `p` can be measured by walking it: not a folder inside an archive, and not one on an FTP or SFTP server,
+/// which Windows' file calls cannot reach (its "Calculate size" link came back at every click, Discord, 2026-12-27).
+pub fn folder_has_size(p: &Path) -> bool {
+    !rf_win::ftp::is_remote(p) && !is_browsable_path(p)
+}
+
 /// [`is_browsable_path`] from the names alone: it never opens a file.
 pub fn is_browsable_path_by_name(p: &Path) -> bool {
     p.ancestors().any(is_browsable_by_name)
@@ -602,6 +609,14 @@ pub fn split(path: &Path) -> Option<(PathBuf, PathBuf)> {
 /// splits as its own root, with an empty inner path).
 pub fn split_inside(path: &Path) -> Option<(PathBuf, PathBuf)> {
     split(path).filter(|(_, inner)| !inner.as_os_str().is_empty())
+}
+
+/// The archive file on the disk that every one of `items` is inside. `None` when there are none, when one is not in an archive, or
+/// when they are in different archives (a tag's view can list such): "beside the archive" is one place only then.
+pub(crate) fn archive_of_all(items: &[PathBuf]) -> Option<PathBuf> {
+    let (first, rest) = items.split_first()?;
+    let (archive, _) = split_inside(first)?;
+    rest.iter().all(|p| split_inside(p).is_some_and(|(a, _)| a == archive)).then_some(archive)
 }
 
 /// Whether `place` is `archive` itself or a folder inside it, told by the text of the paths (no disk access): the panes showing the
@@ -713,6 +728,7 @@ fn nested_copy(archive: &Path, inner: &Path, cancelled: &dyn Fn() -> bool) -> Op
     let dir = temp_root().join(format!("{stem}-nested-{stamp:x}{n}"));
     let mut opts = options(archive);
     opts.only = vec![inner.to_string_lossy().replace('\\', "/")];
+    opts.only_case_sensitive = true;
     // WHY (issue 3173): this copy was made with no way to stop it, so a Cancel pressed while a big archive inside an archive was
     // being taken out did nothing until the whole copy was done. A stopped copy is removed, never kept for the next time.
     if rf_archive::extract_with(archive, &dir, &opts, &mut |_| {}, cancelled).is_err() {
@@ -834,20 +850,21 @@ fn folder_size_from_members(
 pub fn list_inside(archive: &Path, inner: &Path) -> anyhow::Result<Vec<Entry>> {
     let l = listing(archive)?;
     let prefix = member_prefix(inner);
-    let mut out: BTreeMap<String, Entry> = BTreeMap::new();
+    // Sort without regard to case, but keep both spellings when the archive has both (#5103).
+    let mut out: BTreeMap<(String, String), Entry> = BTreeMap::new();
     for e in l.iter() {
         let p = e.path.replace('\\', "/");
         let Some(rest) = p.trim_matches('/').strip_prefix(&prefix).filter(|rest| !rest.is_empty()) else { continue };
         match rest.split_once('/') {
             // a deeper entry: its first component is a folder here
             Some((dir, _)) => {
-                out.entry(dir.to_lowercase()).or_insert_with(|| Entry::new(dir, EntryKind::Dir, 0, e.modified_ms, 0, 0x10));
+                out.entry((dir.to_lowercase(), dir.to_string())).or_insert_with(|| Entry::new(dir, EntryKind::Dir, 0, e.modified_ms, 0, 0x10));
             }
             None => {
                 let kind = if e.is_dir { EntryKind::Dir } else { EntryKind::File };
                 // read-only; encrypted members carry the Windows "encrypted" bit (a lock in the list)
                 let attrs = if e.is_dir { 0x10 } else { 0x01 | if e.encrypted { rf_core::attrs::ENCRYPTED } else { 0 } };
-                out.insert(rest.to_lowercase(), Entry::new(rest, kind, e.size, e.modified_ms, 0, attrs));
+                out.insert((rest.to_lowercase(), rest.to_string()), Entry::new(rest, kind, e.size, e.modified_ms, 0, attrs));
             }
         }
     }
@@ -876,7 +893,7 @@ fn matching(list: &[rf_archive::ArchiveEntry], prefix: &str, root: &Path, is_mat
             }
             let is_dir = i + 1 < parts.len() || e.is_dir;
             let here = at.join(name);
-            if (!is_dir || folders.insert(here.to_string_lossy().to_lowercase())) && is_match(name) {
+            if (!is_dir || folders.insert(here.clone())) && is_match(name) {
                 // as `list_inside` shows them: read-only, encrypted members with the lock
                 let attrs = if is_dir { 0x10 } else { 0x01 | if e.encrypted { rf_core::attrs::ENCRYPTED } else { 0 } };
                 let (kind, size) = if is_dir { (EntryKind::Dir, 0) } else { (EntryKind::File, e.size) };
@@ -991,36 +1008,46 @@ fn extract_items_with(
 ) -> anyhow::Result<Vec<PathBuf>> {
     clean_temp();
     let mut out: Vec<PathBuf> = paths.to_vec();
-    // archive → (indexes into `paths`, inner paths)
-    let mut groups: Vec<(PathBuf, Vec<usize>, Vec<PathBuf>)> = Vec::new();
+    // A.zip can hold both a.txt and A.txt (#5103). Give each spelling a separate temp folder
+    // on Windows, otherwise the two returned paths can both read the first file's contents.
+    let mut counts = HashMap::new();
+    let mut groups: BTreeMap<(PathBuf, usize), (Vec<usize>, Vec<PathBuf>)> = BTreeMap::new();
     for (i, p) in paths.iter().enumerate() {
         if p.exists() {
             continue;
         }
         let Some((a, inner)) = split(p) else { continue };
-        // an item inside a nested archive comes out of the nested archive copy (issue 2973).
-        // The nested archive itself still comes out of the outer one as the file it is.
-        let (ra, rinner) = resolved_with(a.clone(), inner.clone(), cancelled);
+        // Resolve only the containing folder (issue 2973). In A.zip/B.zip/C.zip, C.zip is a file
+        // to copy out of B.zip. Entering C.zip too lost its parent and left us looking in A.zip.
+        let (a, inner) = match (inner.parent(), inner.file_name()) {
+            (Some(parent), Some(name)) => {
+                let (archive, folder) = resolved_with(a, parent.to_path_buf(), cancelled);
+                (archive, folder.join(name))
+            }
+            _ => (a, inner),
+        };
         if cancelled() {
             return Err(rf_archive::Cancelled.into());
         }
-        let (a, inner) = if rinner.as_os_str().is_empty() { (a, inner) } else { (ra, rinner) };
-        match groups.iter_mut().find(|g| g.0 == a) {
-            Some(g) => {
-                g.1.push(i);
-                g.2.push(inner);
-            }
-            None => groups.push((a, vec![i], vec![inner])),
-        }
+        let batch = if cfg!(windows) {
+            let key = (a.clone(), inner.to_string_lossy().replace('\\', "/").to_lowercase());
+            let count = counts.entry(key).or_insert(0);
+            *count += 1;
+            *count
+        } else { 0 };
+        let (idx, inners) = groups.entry((a, batch)).or_default();
+        idx.push(i);
+        inners.push(inner);
     }
     static SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    for (archive, idx, inners) in groups {
+    for ((archive, _), (idx, inners)) in groups {
         let stem = archive.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         let n = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = temp_root().join(format!("{stem}-{stamp:x}{n}"));
         let mut opts = options(&archive);
         opts.only = inners.iter().map(|p| p.to_string_lossy().replace('\\', "/")).collect();
+        opts.only_case_sensitive = true;
         opts.max_bytes = max_bytes;
         while let Err(e) = rf_archive::extract_with(&archive, &dir, &opts, progress, cancelled) {
             let _ = std::fs::remove_dir_all(&dir);
@@ -1421,6 +1448,17 @@ fn names(paths: &[PathBuf]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folders_on_a_server_and_in_an_archive_are_not_measured() {
+        use std::path::Path;
+        for none in ["ftp://192.0.2.1:6969/DCIM", "sftp://host/home", r"C:\x\a.zip\docs"] {
+            assert!(!super::folder_has_size(Path::new(none)), "{none}");
+        }
+        for some in [r"C:\x\docs", r"\\nas\share\docs"] {
+            assert!(super::folder_has_size(Path::new(some)), "{some}");
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -1676,6 +1714,27 @@ mod tests {
         assert_eq!(open_archive_by_name(&zip.join("B.zip").join("a")), None);
     }
 
+    /// The right-click menu offers to extract the selected items of one open archive, beside that archive.
+    #[test]
+    fn items_of_one_archive_can_be_extracted_from_the_menu() {
+        let dir = std::env::temp_dir().join(format!("rf-av-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two, real) = (dir.join("one.zip"), dir.join("two.zip"), dir.join("a.txt"));
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.resize(22, 0);
+        std::fs::write(&one, &eocd).unwrap();
+        std::fs::write(&two, &eocd).unwrap();
+        std::fs::write(&real, b"a").unwrap();
+        assert_eq!(archive_of_all(&[one.join("a.txt"), one.join("sub").join("b.txt")]), Some(one.clone()));
+        assert_eq!(archive_of_all(&[one.join("a.txt"), two.join("a.txt")]), None);
+        assert_eq!(archive_of_all(&[one.join("a.txt"), real]), None);
+        // (the archive itself is extracted whole, by the row it always had)
+        assert_eq!(archive_of_all(&[one]), None);
+        assert_eq!(archive_of_all(&[]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Open with must extract an item inside an archive first (issue 2995). The archive itself
     /// and a real file need no extraction.
     #[test]
@@ -1834,6 +1893,11 @@ mod tests {
         let (arc, inner) = split(&place).unwrap();
         let (real, rest) = resolved(arc, inner);
         assert_eq!(names(list_inside(&real, &rest).unwrap()), ["deep.txt"]);
+        // C.zip itself copies out of B.zip, alongside an ordinary file from the same level.
+        let got = extract_items(&[place, a.join("B.zip").join("mid.txt")], &|| false, &mut |_| {}).unwrap();
+        assert_eq!(got[0].file_name().unwrap(), "C.zip");
+        assert_eq!(std::fs::read(&got[0]).unwrap(), std::fs::read(&real).unwrap());
+        assert_eq!(std::fs::read(&got[1]).unwrap(), b"mid");
         // and a file at the bottom copies out
         let got = extract_items(&[a.join("B.zip").join("C.zip").join("deep.txt")], &|| false, &mut |_| {}).unwrap();
         assert_eq!(std::fs::read(&got[0]).unwrap(), b"deep");
@@ -1851,6 +1915,37 @@ mod tests {
         let (real, rest) = resolved(arc, inner);
         assert_eq!(names(list_inside(&real, &rest).unwrap()), ["src"]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn copying_case_only_archive_names_gets_the_selected_bytes() {
+        use std::io::Write as _;
+        let base = std::env::temp_dir().join(format!("rf-av-case-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let archive = base.join("case.zip");
+        let mut w = rf_archive::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+        let members = ["readme.txt", "README.txt", "Docs/note", "docs/note"];
+        for name in members {
+            w.start_file(name, rf_archive::SimpleFileOptions::default()).unwrap();
+            w.write_all(name.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        let rows = list_inside(&archive, Path::new("")).unwrap();
+        assert_eq!(rows.iter().map(|e| e.name.to_string()).collect::<Vec<_>>(), ["Docs", "docs", "README.txt", "readme.txt"]);
+        let copy = |names: &[&str]| {
+            let paths: Vec<_> = names.iter().map(|n| archive.join(n)).collect();
+            extract_items(&paths, &|| false, &mut |_| {}).unwrap()
+        };
+        for name in members {
+            assert_eq!(std::fs::read_to_string(&copy(&[name])[0]).unwrap(), name);
+        }
+        for (file, name) in copy(&members).iter().zip(members) {
+            assert_eq!(std::fs::read_to_string(file).unwrap(), name);
+        }
+        let folders = copy(&["Docs", "docs"]);
+        assert_eq!(std::fs::read_to_string(folders[0].join("note")).unwrap(), "Docs/note");
+        assert_eq!(std::fs::read_to_string(folders[1].join("note")).unwrap(), "docs/note");
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
