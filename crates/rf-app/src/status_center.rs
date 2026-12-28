@@ -1794,8 +1794,7 @@ fn render_names(op: &OpState, p: &Palette) -> AnyElement {
                         .min_w_0()
                         .whitespace_nowrap()
                         .overflow_hidden()
-                        .text_ellipsis() // adds "..." for long names
-                        .child(crate::rtl::display_text(n)),
+                        .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(n))), // adds "..." for long names
                 ),
         );
     }
@@ -1948,7 +1947,8 @@ pub enum ExtractTo {
 /// WHY (Discord, 2026-12-17, 1.3.0-beta.2). With every part selected, each part was extracted as an archive of its own: the same
 /// files several times over, with the question about replacing them for each part after the first.
 fn one_per_set(archives: Vec<std::path::PathBuf>, set_of: &dyn Fn(&std::path::Path) -> Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
-    let key = |p: &std::path::Path| p.to_string_lossy().to_lowercase();
+    // (whatever the case, but on Linux "A.zip" and "a.zip" are two archives: the second was left out)
+    let key = crate::quick_jump::path_key;
     let mut taken = std::collections::HashSet::new();
     let mut out = Vec::new();
     for a in archives {
@@ -2013,8 +2013,12 @@ pub fn extract_pick(cx: &mut App, archives: Vec<std::path::PathBuf>) {
 
 /// Asks for a folder (Windows' folder dialog) and copies the items there: F5 of Total Commander's keys in a tab with one pane.
 pub fn copy_pick(cx: &mut App, sources: Vec<std::path::PathBuf>) {
+    copy_pick_titled(cx, sources, t!("Klasöre kopyala").to_string());
+}
+
+/// [`copy_pick`] with the folder dialog's title given: "Şuraya çıkar…" on items inside an archive asks with its own.
+pub(crate) fn copy_pick_titled(cx: &mut App, sources: Vec<std::path::PathBuf>, title: String) {
     let (tx, rx) = futures::channel::oneshot::channel::<Option<std::path::PathBuf>>();
-    let title = t!("Klasöre kopyala").to_string();
     rf_win::sta::run(move |owner| {
         let _ = tx.send(rf_win::dialogs::pick(owner, &title, rf_win::dialogs::Pick::Folder));
     });
@@ -4462,6 +4466,9 @@ mod one_per_set_tests {
         assert_eq!(got, vec![p(r"C:\d\Film.part1.rar"), p(r"C:\d\other.zip"), p(r"C:\d\backup.7z.001")]);
         // archives that are no parts of a set are all kept, in their order
         assert_eq!(super::one_per_set(vec![p("b.zip"), p("a.zip")], &set_of), vec![p("b.zip"), p("a.zip")]);
+        // two archives that differ in case are two on Linux
+        #[cfg(target_os = "linux")]
+        assert_eq!(super::one_per_set(vec![p("/d/A.zip"), p("/d/a.zip")], &set_of), vec![p("/d/A.zip"), p("/d/a.zip")]);
     }
 }
 

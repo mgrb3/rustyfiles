@@ -1310,11 +1310,12 @@ pub struct Settings {
     pub sidebar_text_percent: u16,
     /// The sidebar's icons, px (16, 20 or 24; issue 1888: small on a 4K screen). The rows and the text keep their own settings.
     pub sidebar_icon_px: u16,
-    /// Thinner sidebar rows (32 → 24, 36 → 28 in the Windows File Explorer look), for more places without scrolling (issue 266).
+    /// Thinner sidebar rows (32 → 24, 36 → 28 in the Windows File Explorer look; the folder tree's 30 → 26), for more places without
+    /// scrolling (issue 266).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub sidebar_compact: bool,
-    /// The sidebar's rows halfway between the normal and the compact ones (off; discussion 879). `sidebar_compact` wins when both
-    /// are on.
+    /// The sidebar's rows, the folder tree's too, halfway between the normal and the compact ones (off; discussion 879).
+    /// `sidebar_compact` wins when both are on.
     pub sidebar_medium: bool,
     /// The fourth sidebar density choice: shorter rows, no row gaps and smaller section spacing.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -2081,6 +2082,8 @@ pub struct Settings {
     /// With two files selected (or one in each pane of a split tab) the preview pane offers to show their diff (issue 1915). Off:
     /// the bar would come up for any two files, most of which are not two versions of one file.
     pub preview_compare: bool,
+    /// While browsing JPEGs in the preview pane, prepare the adjacent photo in the browsing direction (PR 6369).
+    pub preview_prefetch_jpeg: bool,
     /// The preview pane draws PDF files itself, with the pages of DirectLook, instead of through the preview handler of the installed
     /// PDF program (issue 5047: Adobe's takes a while for every file). Off: that handler may have a search and a toolbar of its own.
     /// On by default on Linux, which has no such handler: a PDF would never be shown there otherwise.
@@ -2207,6 +2210,9 @@ pub struct Settings {
     /// The path in the address bar shows the folders' names on the disk (`C:\Users\me\Documents`) instead of the names Windows
     /// translates them to (`C:\Kullanıcılar\me\Belgeler`), as typed or used by programs (issue 442). Off: Explorer's look.
     pub address_real_names: bool,
+    /// A slash between the folders in the address bar (`C:/Users/me`) instead of an arrow, and in the path above each pane. Only the look:
+    /// a copied path has Windows' own backslashes. Off: Explorer's look.
+    pub address_slashes: bool,
     /// Double-clicking a ZIP/7z/tar opens it like a folder (read-only).
     pub browse_archives: bool,
     /// Double-clicking an archive extracts it, as a click on "Çıkar" does (`quick_extract`), whatever `browse_archives` says (issue 3055).
@@ -3310,6 +3316,7 @@ impl Default for Settings {
             folder_sizes_button: false,
             preview_folder_size_on_request: false,
             preview_compare: false,
+            preview_prefetch_jpeg: false,
             preview_pdf_own: cfg!(target_os = "linux"),
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
@@ -3355,6 +3362,7 @@ impl Default for Settings {
             sidebar_tree_follow: true,
             address_commands: true,
             address_real_names: false,
+            address_slashes: false,
             browse_archives: true,
             extract_on_open: false,
             archive_remember_passwords: true,
@@ -4587,6 +4595,25 @@ mod inactive_tab_style_tests {
             InactiveTabStyle::Off,
             "an unknown value falls back to off"
         );
+    }
+}
+
+#[cfg(test)]
+mod preview_prefetch_tests {
+    use super::Settings;
+
+    #[test]
+    fn jpeg_prefetch_is_opt_in_and_its_setting_round_trips() {
+        assert!(!Settings::default().preview_prefetch_jpeg);
+        let existing: Settings = toml::from_str("preview_open = true").unwrap();
+        assert!(!existing.preview_prefetch_jpeg);
+
+        for enabled in [true, false] {
+            let settings = Settings { preview_prefetch_jpeg: enabled, ..existing.clone() };
+            let text = toml::to_string(&settings).unwrap();
+            let loaded: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(loaded.preview_prefetch_jpeg, enabled);
+        }
     }
 }
 

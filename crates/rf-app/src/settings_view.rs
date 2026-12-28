@@ -5392,7 +5392,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                         "bg-opacity",
                         &pp,
                         (opacity * 100.).round() as u32,
-                        vec![(10, "%10".into()), (20, "%20".into()), (35, "%35".into()), (50, "%50".into())],
+                        [10u32, 20, 35, 50].map(|v| (v, crate::i18n::pct(v as f32).into())).to_vec(),
                         |s, v| s.background_opacity = v as f32 / 100.,
                     ),
                 ),
@@ -5637,6 +5637,14 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Önizlemede iki dosyayı karşılaştır"),
         Some(t!("İki dosya seçiliyken (ya da bölünmüş sekmenin her panelinde birer dosya) önizleme farklarını göstermeyi önerir")),
         sw("preview-compare", p, s.preview_compare, |s, v| s.preview_compare = v),
+    )));
+    #[cfg(windows)]
+    v.push((ag(AppearanceGroup::Preview), card(
+        p,
+        L::Images,
+        t!("Sonraki JPEG fotoğrafı önceden yükle"),
+        Some(t!("Önizleme panelinde fotoğraflara göz atarken ilerlediğiniz yöndeki komşu JPEG'i önceden hazırlar")),
+        sw("preview-prefetch-jpeg", p, s.preview_prefetch_jpeg, |s, v| s.preview_prefetch_jpeg = v),
     )));
     v.push((ag(AppearanceGroup::Preview), card(
         p,
@@ -6267,7 +6275,11 @@ fn confirm_apply_layout(window: &mut Window, cx: &mut App) {
         crate::prompt::notice(t!("Her klasöre uygula"), t!("Kendi düzenini hatırlayan bir klasör yok: her klasör buradaki varsayılanlarla açılıyor.").to_string(), window, cx);
         return;
     }
-    let message = t!("Kendi düzenini hatırlayan {n} klasör onu unutur ve yeniden açılınca buradaki düzeni, boyutları, sıralamayı ve gruplamayı alır. Sütunları kalır.").replace("{n}", &n.to_string());
+    let message = crate::organizer::plural(
+        n,
+        t!("Kendi düzenini hatırlayan 1 klasör onu unutur ve yeniden açılınca buradaki düzeni, boyutları, sıralamayı ve gruplamayı alır. Sütunları kalır."),
+        t!("Kendi düzenini hatırlayan {n} klasör onu unutur ve yeniden açılınca buradaki düzeni, boyutları, sıralamayı ve gruplamayı alır. Sütunları kalır."),
+    );
     crate::prompt::show(
         t!("Her klasöre uygula"),
         Some(message),
@@ -6937,6 +6949,13 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         t!("Adres çubuğunda klasörlerin gerçek adları"),
         Some(t!("Yol, Windows'un çevirdiği adlar yerine diskteki adlarla gösterilir (Users, Documents…), programların ve komutların kullandığı gibi")),
         sw("addr-real", p, s.address_real_names, |s, v| s.address_real_names = v),
+    ));
+    v.push(card(
+        p,
+        L::ChevronRight,
+        t!("Adres çubuğunda ok yerine eğik çizgi"),
+        Some(t!("Klasörlerin arasında ok yerine / durur: C:/Users/Belgeler")),
+        sw("addr-slashes", p, s.address_slashes, |s, v| s.address_slashes = v),
     ));
     v.push(card(
         p,
@@ -8876,9 +8895,9 @@ fn advanced(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         link_row(p, "export", L::Upload, t!("Ayarları dışa aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları dışa aktar"), PickTarget::Export)),
         link_row(p, "import", L::Download, t!("Ayarları içe aktar"), None, |window, cx| pick_into(window, cx, t!("Ayarları içe aktar"), PickTarget::Import)),
         // (in the text editor chosen under Developer tools, as Edit (F4) does: it was always Notepad, issue 1138)
-        link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), Some(t!("settings.toml metin düzenleyicide açılır")), |_, cx| {
+        link_row(p, "edit-file", L::FilePen, t!("Ayar dosyasını düzenle"), Some(t!("settings.toml metin düzenleyicide açılır")), |window, cx| {
             if let Some(path) = settings::path() {
-                crate::workspace::edit_in_text_editor(vec![path], cx.global::<Settings>().text_editor_path.clone());
+                crate::workspace::edit_in_text_editor(vec![path], cx.global::<Settings>().text_editor_path.clone(), window, cx);
             }
         }),
     ]);

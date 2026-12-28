@@ -611,6 +611,14 @@ pub fn split_inside(path: &Path) -> Option<(PathBuf, PathBuf)> {
     split(path).filter(|(_, inner)| !inner.as_os_str().is_empty())
 }
 
+/// The archive file on the disk that every one of `items` is inside. `None` when there are none, when one is not in an archive, or
+/// when they are in different archives (a tag's view can list such): "beside the archive" is one place only then.
+pub(crate) fn archive_of_all(items: &[PathBuf]) -> Option<PathBuf> {
+    let (first, rest) = items.split_first()?;
+    let (archive, _) = split_inside(first)?;
+    rest.iter().all(|p| split_inside(p).is_some_and(|(a, _)| a == archive)).then_some(archive)
+}
+
 /// Whether `place` is `archive` itself or a folder inside it, told by the text of the paths (no disk access): the panes showing the
 /// archive and its folders are the ones that must be read again when it is rewritten.
 pub fn holds(archive: &Path, place: &Path) -> bool {
@@ -1704,6 +1712,27 @@ mod tests {
         assert_eq!(open_archive_by_name(Path::new(r"C:\x\parts")), None);
         // (B.zip exists only inside A.zip)
         assert_eq!(open_archive_by_name(&zip.join("B.zip").join("a")), None);
+    }
+
+    /// The right-click menu offers to extract the selected items of one open archive, beside that archive.
+    #[test]
+    fn items_of_one_archive_can_be_extracted_from_the_menu() {
+        let dir = std::env::temp_dir().join(format!("rf-av-members-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two, real) = (dir.join("one.zip"), dir.join("two.zip"), dir.join("a.txt"));
+        let mut eocd = b"PK\x05\x06".to_vec();
+        eocd.resize(22, 0);
+        std::fs::write(&one, &eocd).unwrap();
+        std::fs::write(&two, &eocd).unwrap();
+        std::fs::write(&real, b"a").unwrap();
+        assert_eq!(archive_of_all(&[one.join("a.txt"), one.join("sub").join("b.txt")]), Some(one.clone()));
+        assert_eq!(archive_of_all(&[one.join("a.txt"), two.join("a.txt")]), None);
+        assert_eq!(archive_of_all(&[one.join("a.txt"), real]), None);
+        // (the archive itself is extracted whole, by the row it always had)
+        assert_eq!(archive_of_all(&[one]), None);
+        assert_eq!(archive_of_all(&[]), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Open with must extract an item inside an archive first (issue 2995). The archive itself

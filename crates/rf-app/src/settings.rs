@@ -46,6 +46,7 @@ impl SettingsExt for Settings {
         // (before the tray icon is added at the start, so it is added with the chosen app icon and not swapped a moment later: issue 1721)
         rf_win::tray::set_icon_file(self.app_icon.as_deref());
         crate::background::sync_tray(self.run_in_background, self.hide_tray_icon);
+        CATCH_EXPLORER_WINDOWS.store(self.catch_explorer_windows, Ordering::Relaxed);
         crate::background::sync_explorer_catch(self.catch_explorer_windows);
         crate::cursor_blur::sync(self);
         crate::themes::set(&self.theme_folder);
@@ -321,6 +322,9 @@ pub(crate) fn window_theme_changed(old: &Settings, new: &Settings) -> bool {
         || old.menu_material != new.menu_material || old.font != new.font || old.text_percent != new.text_percent
         || old.windows_file_explorer_theme != new.windows_file_explorer_theme || old.explorer_metrics != new.explorer_metrics
 }
+
+/// Cached value of `Settings::catch_explorer_windows` so Dock click actions can check it without reading settings on the worker thread.
+pub(crate) static CATCH_EXPLORER_WINDOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How many times the settings were changed through [`update`] or [`update_live`] in this process: what Settings compares before it
 /// serialises all of them again at a draw to see what changed (the Overview's "Recently changed", design 4.6), so that a draw with

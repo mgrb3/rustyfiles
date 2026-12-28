@@ -1595,8 +1595,9 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
     let list = cx.try_global::<OpenWorkspaces>().map(|g| g.0.clone()).unwrap_or_default();
     // the sizes remembered for the changed folders and every folder above them, also where no pane shows them now (issue 965: a
     // deletion in a subfolder, then Back, showed the parent's old size)
-    for d in touched.all_dirs() {
-        rf_win::foldersize::shared_cache().invalidate_up(&d);
+    let all = touched.all_dirs();
+    for d in &all {
+        rf_win::foldersize::shared_cache().invalidate_up(d);
     }
     let dirs = touched.remote_dirs();
     for (_, ws) in list {
@@ -1609,8 +1610,11 @@ pub(crate) fn reread_touched(touched: &rf_core::touched::Touched, cx: &mut App) 
         for v in views {
             v.update(cx, |v, cx| v.reread_touched(touched, cx));
         }
-        if let Some(tree) = tree.filter(|_| !dirs.is_empty()) {
-            tree.update(cx, |t, cx| t.reread(&dirs, cx));
+        if let Some(tree) = tree {
+            tree.update(cx, |t, cx| {
+                t.reread(&dirs, cx);
+                t.look_into_again(&all, cx);
+            });
         }
     }
 }
@@ -8731,7 +8735,12 @@ impl Workspace {
                 Item::action(t!("Kenar çubuğuna sabitle"), MenuIcon::Lucide(L::Pin), with(|ws, p, _, cx| ws.set_pinned(p, true, cx)))
             },
         ];
-        if is_pinned {
+        // (a folder of a group has the same name of its own without being pinned, issue 4628)
+        let grouped = {
+            let s = cx.global::<crate::settings::Settings>();
+            s.sidebar_groups_on && s.sidebar_groups.iter().any(|g| g.folders.contains(&path))
+        };
+        if is_pinned || grouped {
             items.push(Item::action(t!("Kenar çubuğundaki adı…"), MenuIcon::Lucide(L::PencilLine), with(|ws, p, w, cx| {
                 // (a connected share's row under Network is the folder its pin holds by address, and the name is the pin's)
                 let p = network_pin::pin_of(&ws.current_pins(cx), &p).unwrap_or(p);
@@ -9025,15 +9034,11 @@ impl Workspace {
         );
     }
 
-    /// After a sidebar folder was renamed: its pin follows it, and so does every tab that showed it or a folder inside it.
+    /// After a sidebar folder was renamed: its pin and what is remembered of it follow it, and so does every tab that showed it or a
+    /// folder inside it.
     fn place_renamed(&mut self, from: &std::path::Path, to: &std::path::Path, cx: &mut Context<Self>) {
-        crate::places::addresses_follow(cx, from, Some(to));
-        let pins = self.current_pins(cx);
-        if let Some(list) = crate::places::pins_after(&pins, from, Some(to)) {
-            crate::settings::update(cx, |s| s.pinned = Some(list));
-        }
-        crate::sidebar_groups::follow(cx, from, Some(to));
-        crate::places::pin_names_follow(cx, from, Some(to));
+        let shown = self.current_pins(cx);
+        crate::places::shown_pins_follow(cx, shown, from, to);
         self.places.update(cx, |p, cx| p.refresh(cx));
         for t in &self.tabs {
             for v in std::iter::once(&t.left).chain(t.right.as_ref()) {
@@ -9159,9 +9164,10 @@ impl Workspace {
             let without = |rows: &[PathBuf]| Some(rows.iter().filter(|p| !network_pin::same(p, &path)).cloned().collect());
             let Some((rest, bin_place)) = crate::places::pins_around_bin(&list, position, without) else { return };
             list = rest;
-            // (this pin's only: a pinned folder inside it stays, with its name)
+            // (this pin's only: a pinned folder inside it stays, with its name; so does a folder a group still shows, issue 4628)
             crate::settings::update(cx, |s| {
-                s.pinned_names.retain(|(p, _)| !network_pin::same(p, &path));
+                let grouped = s.sidebar_groups.iter().any(|g| g.folders.iter().any(|f| network_pin::same(f, &path)));
+                s.pinned_names.retain(|(p, _)| grouped || !network_pin::same(p, &path));
                 s.recycle_pin_position = bin_place;
             });
         } else {
@@ -10334,7 +10340,9 @@ impl Workspace {
         let drop_bg = p.selection;
         // (the row fills the box; its own width, measured as it is laid out, is the room the segments have)
         let room = self.crumb_room.clone();
-        let mut row = h_flex().flex_1().min_w_0().relative().gap_0p5().items_center().text_sm().overflow_hidden().child(
+        // Settings → "address_slashes": the path reads as it is written, C:/Users/me/, its names close to the slashes
+        let slashes = cx.global::<crate::settings::Settings>().address_slashes;
+        let mut row = h_flex().flex_1().min_w_0().relative().when(!slashes, |d| d.gap_0p5()).items_center().text_sm().overflow_hidden().child(
             canvas(
                 move |bounds, window, _| {
                     let w = f32::from(bounds.size.width);
@@ -10414,6 +10422,8 @@ impl Workspace {
         row = row.child(home_icon);
         let chevron = |id: (&'static str, usize), dir: Option<PathBuf>, p: &Palette, cx: &mut Context<Self>| {
             let cloud = loc.cloud_address().is_some();
+            // (the one after the Home button is not part of the path: it stays an arrow)
+            let slash = slashes && id != ("crumb-chev", 0);
             div()
                 .id(id)
                 .h(px(CRUMB_H))
@@ -10422,7 +10432,7 @@ impl Workspace {
                 .px_0p5()
                 .rounded(theme::RADIUS_SM)
                 .hover(|s| s.bg(p.hover))
-                .child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary))
+                .map(|d| if slash { d.text_color(p.text_tertiary).child("/") } else { d.child(Icon::new(L::ChevronRight).size(icon::XS).text_color(p.text_tertiary)) })
                 .on_hover({
                     let dir = dir.clone();
                     cx.listener(move |this, hovered: &bool, window, cx| {
@@ -10455,7 +10465,7 @@ impl Workspace {
                             .h(px(CRUMB_H))
                             .flex()
                             .items_center()
-                            .px_1p5()
+                            .map(|d| if slashes { d.px_0p5() } else { d.px_1p5() })
                             .rounded(theme::RADIUS_SM)
                             .text_color(p.text_secondary)
                             .hover(|s| s.bg(p.hover).text_color(p.text))
@@ -10488,7 +10498,7 @@ impl Workspace {
                     .h(px(CRUMB_H))
                     .flex()
                     .items_center()
-                    .px_1p5()
+                    .map(|d| if slashes { d.px_0p5() } else { d.px_1p5() })
                     .rounded(theme::RADIUS_SM)
                     .whitespace_nowrap()
                     .when(last, |d| d.font_weight(FontWeight::MEDIUM))
@@ -10879,7 +10889,7 @@ impl Workspace {
         // Windows' own pictures: the Explorer look's, or the other look's with its switch on (issue 1211)
         let windows_icons = windows_theme || cx.global::<crate::settings::Settings>().sidebar_windows_icons;
         let windows_home = windows_icons && matches!(&target, Location::Home);
-        let recycle_icon_watch = windows_icons && matches!(&target, Location::RecycleBin);
+        let recycle_icon_watch = matches!(&target, Location::RecycleBin);
         let shell_icon = if windows_icons {
             let icon_px = icon_px as u32;
             match &target {
@@ -10922,11 +10932,14 @@ impl Workspace {
             rows.len() - 1
         };
         let kb_ringed = self.sidebar_kb_ring == Some(kb_ix);
+        // a folder's name as the file list and the tree show it: "דוחות.old" stood here as "old.דוחות" (a drive's name keeps its
+        // letter where the interface's direction puts it)
+        let shown = if target3.path().is_some_and(|p| p.parent().is_some()) { crate::rtl::display_text(&label) } else { label.clone() };
         h_flex()
             .id(id)
             // (a place the screen reader reads by its name, the open one selected)
             .role(Role::ListItem)
-            .aria_label(label.clone())
+            .aria_label(label)
             .aria_selected(active)
             // A row of the scrolling sidebar never shrinks: squeezed to its least height, a drive's second line ran into the next row.
             .flex_shrink_0()
@@ -10998,7 +11011,7 @@ impl Workspace {
                 let text = v_flex()
                     .overflow_hidden()
                     // (room for the eject button, which stands over the name's line so the drive's bar keeps its full width)
-                    .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().when(eject_letter.is_some(), |d| d.pr(px(22.))).when(crate::i18n::active().is_rtl(), |d| d.flex()).child(label))
+                    .child(crate::rtl::at_start(div().whitespace_nowrap().overflow_hidden().text_ellipsis().when(eject_letter.is_some(), |d| d.pr(px(22.))), shown))
                     .children(extra);
                 // On the rail the text is laid out all the same, unseen and taking no width: a row is then as high there as in the
                 // sidebar that comes out of it, whatever the text size and a drive's lines, and nothing under it moves (issue 5330).
@@ -11197,9 +11210,10 @@ impl Workspace {
         let active = self.active_tab().read(cx).location() == &Location::RecycleBin;
         let accent = p.accent;
         // in the accent like the other pinned items, instead of the muted grey used beside Settings at the bottom
+        let (icon, theme_names) = crate::places::recycle_look(self.places.read(cx).recycle_full);
         let item = self.sidebar_item(
-            "sb-recycle".into(), L::Trash, p.accent, t!("Geri Dönüşüm Kutusu").into(),
-            Location::RecycleBin, active, true, None, p, cx, &["user-trash"],
+            "sb-recycle".into(), icon, p.accent, t!("Geri Dönüşüm Kutusu").into(),
+            Location::RecycleBin, active, true, None, p, cx, theme_names,
         );
         div().id("sb-recycle-pin-wrap").flex_shrink_0()
             .on_drag(RecyclePinDrag { ix: position }, |d, _, _, cx| cx.new(|_| d.clone()))
@@ -12037,9 +12051,10 @@ impl Workspace {
         }
         // (it can be left out, Settings › Appearance › Sidebar sections: discussion 720)
         if bin_layout.recycle_in_list || bin_layout.recycle_at_bottom {
+            let (icon, theme_names) = crate::places::recycle_look(self.places.read(cx).recycle_full);
             let row = self.sidebar_item(
                 "sb-recycle".into(),
-                L::Trash,
+                icon,
                 p.text_secondary,
                 t!("Geri Dönüşüm Kutusu").into(),
                 Location::RecycleBin,
@@ -12048,7 +12063,7 @@ impl Workspace {
                 None,
                 p,
                 cx,
-                &["user-trash"],
+                theme_names,
             );
             if bin_layout.recycle_in_list {
                 col = col.child(row);
@@ -12278,7 +12293,7 @@ impl Workspace {
                     .tooltip(|_, cx| rf_ui::tooltip::label(t!("Klasörü düzenleyicide aç"), cx))
                     .child(Icon::new(L::Code).size(icon::XS))
                     .child(t!("Aç"))
-                    .on_click(move |_, _, _| open_in_ide(dir.clone(), ide.clone()))
+                    .on_click(move |_, window, cx| open_in_ide(dir.clone(), ide.clone(), window, cx))
             })
         };
         let mut left = h_flex().gap_3();
@@ -13542,9 +13557,47 @@ fn tooltip_keys(id: &str) -> &'static str {
     }
 }
 
+/// An editor did not start, most often because the one chosen in Settings is gone: told in the window, with what `failed` brings
+/// (the program, empty when none was found, and the reason). The click did nothing before.
+fn tell_editor_failed(failed: futures::channel::oneshot::Receiver<(String, String)>, window: &Window, cx: &mut App) {
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        // (the sender is dropped when the editor started)
+        let Ok((program, why)) = failed.await else { return };
+        let (title, text) = editor_failed_text(&program, &why);
+        let _ = handle.update(cx, |_, window, cx| crate::prompt::notice(title, text, window, cx));
+    })
+    .detach();
+}
+
+/// The title and the text of that message, as "Open with" says it (`open_selection_in`).
+fn editor_failed_text(program: &str, why: &str) -> (String, String) {
+    if program.is_empty() {
+        return (t!("Program başlatılamadı").to_string(), why.to_string());
+    }
+    (format!("{}: {}", t!("Program başlatılamadı"), rf_core::openrules::program_label(program)), format!("{program}\n{why}"))
+}
+
+#[cfg(test)]
+mod editor_failed_tests {
+    #[test]
+    fn a_missing_editor_is_named_with_its_path_and_the_reason() {
+        let editor = std::path::Path::new("Programs").join("Old editor.exe").to_string_lossy().into_owned();
+        let (title, text) = super::editor_failed_text(&editor, "not found");
+        assert!(title.ends_with(": Old editor"), "{title}");
+        assert_eq!(text, format!("{editor}\nnot found"));
+        // none chosen and none installed: there is no program to name
+        let (title, text) = super::editor_failed_text("", "no editor found");
+        assert!(!title.contains(':'), "{title}");
+        assert_eq!(text, "no editor found");
+    }
+}
+
 /// Opens the files among `paths` in the text editor `editor` (Settings; empty: Notepad). Folders are left out. Notepad takes one
 /// file a run, so it is started once per file (at most 20); any other editor gets them all in one run (they open as its tabs).
-pub fn edit_in_text_editor(paths: Vec<PathBuf>, editor: String) {
+pub fn edit_in_text_editor(paths: Vec<PathBuf>, editor: String, window: &Window, cx: &mut App) {
+    let (tx, failed) = futures::channel::oneshot::channel();
+    tell_editor_failed(failed, window, cx);
     std::thread::spawn(move || {
         let files: Vec<PathBuf> = paths.into_iter().filter(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file())).collect();
         if files.is_empty() {
@@ -13556,6 +13609,7 @@ pub fn edit_in_text_editor(paths: Vec<PathBuf>, editor: String) {
         if editor.is_empty() || Path::new(&editor).file_name().is_some_and(|n| n.eq_ignore_ascii_case("notepad.exe")) {
             if let Err(e) = rf_win::openwith::open_in_text_editor(&files) {
                 log::warn!("edit in text editor: {e:#}");
+                let _ = tx.send((String::new(), format!("{e:#}")));
             }
             return;
         }
@@ -13572,6 +13626,7 @@ pub fn edit_in_text_editor(paths: Vec<PathBuf>, editor: String) {
             }
             if let Err(e) = cmd.spawn() {
                 log::warn!("edit in text editor ({program}): {e}");
+                let _ = tx.send((program, e.to_string()));
                 return;
             }
         }
@@ -13608,7 +13663,9 @@ mod code_on_path_tests {
 
 /// Drop onto a sidebar entry / breadcrumb segment: Explorer rules (same volume = move).
 /// Opens `dir` in the user's editor (`ide` path, else VS Code's `code` launcher).
-pub fn open_in_ide(dir: PathBuf, ide: String) {
+pub fn open_in_ide(dir: PathBuf, ide: String, window: &Window, cx: &mut App) {
+    let (tx, failed) = futures::channel::oneshot::channel();
+    tell_editor_failed(failed, window, cx);
     std::thread::spawn(move || {
         #[cfg(windows)]
         use std::os::windows::process::CommandExt;
@@ -13618,16 +13675,21 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
         use rf_win::editors::folder_args;
         #[cfg(not(windows))]
         let folder_args = |_: &std::path::Path, dir: &PathBuf| [dir.clone()];
+        let mut program = ide.clone();
         let r = if ide.is_empty() {
             // "automatic": the first of the editors we know that is installed (`rf_win::editors`; looked for here, on this thread)
             match rf_win::editors::installed().first() {
-                Some(editor) => std::process::Command::new(&editor.exe).args(folder_args(&editor.exe, &dir)).spawn(),
+                Some(editor) => {
+                    program = editor.exe.to_string_lossy().into_owned();
+                    std::process::Command::new(&editor.exe).args(folder_args(&editor.exe, &dir)).spawn()
+                }
                 // None of them: `code` on the PATH, as it always was. Looked for on the PATH only and started by its full path, with the
                 // folder as an argument: `cmd /c code .` run inside the folder found a `code.cmd` or `code.exe` IN that folder first (cmd
                 // searches the current folder before the PATH), so opening a downloaded folder could run a program it carried
                 // (reported privately).
                 None => match code_on_path() {
                     Some(code) => {
+                        program = code.to_string_lossy().into_owned();
                         let mut command = std::process::Command::new(code);
                         command.arg(&dir);
                         #[cfg(windows)]
@@ -13642,6 +13704,8 @@ pub fn open_in_ide(dir: PathBuf, ide: String) {
         };
         if let Err(e) = r {
             log::warn!("open in editor: {e}");
+            let why = if program.is_empty() { t!("Kod düzenleyici bulunamadı. Ayarlar'da birini seçin.").to_string() } else { e.to_string() };
+            let _ = tx.send((program, why));
         }
     });
 }
@@ -13852,7 +13916,9 @@ fn drop_with_keys(sources: Vec<PathBuf>, dest: PathBuf, ctrl: bool, shift: bool,
     // Alt or Ctrl+Shift: shortcuts to the items, made in the folder (a phone's or an FTP folder takes no shortcut: the items go as usual)
     if crate::ops::drop_makes_links(ctrl, shift, alt, gpui_platform_windows::dnd_hint::allowed()) && !rf_win::ftp::is_remote(&dest) && dest.is_dir() {
         cx.spawn(async move |cx| {
-            cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).await;
+            if let Err(e) = cx.background_spawn(async move { crate::ops::make_shortcuts(&sources, &dest) }).await {
+                crate::ops::tell_new_item_failed(e, cx);
+            }
             cx.update(|cx| after(Vec::new(), cx));
         })
         .detach();
@@ -15140,6 +15206,7 @@ impl Render for Workspace {
                 // (a share the file holds that is no number, or out of range, is the middle)
                 let split = Some(cx.global::<crate::settings::Settings>().dual_pane_split).filter(|s| s.is_finite()).map_or(0.5, |s| s.clamp(SPLIT_MIN, SPLIT_MAX));
                 let show_paths = cx.global::<crate::settings::Settings>().dual_pane_paths;
+                let slashes = cx.global::<crate::settings::Settings>().address_slashes;
                 let pane = |view: Entity<FolderView>, is_right: bool, active: bool, cx: &mut Context<Self>| {
                     // the pane's own folder above it (Discussion 732): the address bar shows only the active pane's
                     // Each folder of the path is a step to click, as in the address bar (issue 1619): a folder above the one shown is
@@ -15233,7 +15300,7 @@ impl Render for Workspace {
                                 h_flex()
                                     .flex_none()
                                     .items_center()
-                                    .when(i > 0, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child(if gpui::layout_rtl() { "‹" } else { "›" })))
+                                    .when(i > 0, |d| d.child(div().px_0p5().text_color(p.text_tertiary).child(if slashes { "/" } else if gpui::layout_rtl() { "‹" } else { "›" })))
                                     .child(
                                         div()
                                             .id(("pane-step", usize::from(is_right) * 4096 + i))
@@ -15467,7 +15534,7 @@ impl Render for Workspace {
             // follows once the rename ends.
             if self.active_tab().read(cx).renaming.is_none() {
                 let target = self.pane_target(cx);
-                self.preview.update(cx, |pv, cx| pv.set_target(target, cx));
+                self.preview.update(cx, |pv, cx| pv.set_browsing_target(target, self.active_tab(), cx));
             }
             let pair = self.preview_pair(cx);
             self.preview.update(cx, |pv, cx| pv.set_pair(pair, cx));
@@ -15712,16 +15779,16 @@ impl Render for Workspace {
                     this.open_tab(Location::Path(d), window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &EditFiles, _, cx| {
+            .on_action(cx.listener(|this, _: &EditFiles, window, cx| {
                 let paths = this.active_tab().read(cx).selection_paths();
                 if !paths.is_empty() {
-                    edit_in_text_editor(paths, cx.global::<crate::settings::Settings>().text_editor_path.clone());
+                    edit_in_text_editor(paths, cx.global::<crate::settings::Settings>().text_editor_path.clone(), window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenInIde, _, cx| {
+            .on_action(cx.listener(|this, _: &OpenInIde, window, cx| {
                 if let Some(dir) = this.active_tab().read(cx).location().path().map(Path::to_path_buf) {
                     let ide = cx.global::<crate::settings::Settings>().ide_path.clone();
-                    open_in_ide(dir, ide);
+                    open_in_ide(dir, ide, window, cx);
                 }
             }))
             .on_action(cx.listener(|_, _: &ToggleToolbar, _, cx| {

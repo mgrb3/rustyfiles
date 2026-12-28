@@ -711,7 +711,7 @@ impl LookWindow {
                     .overflow_hidden()
                     .gap(space::SM)
                     .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
-                    .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
+                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate(), self.title.clone())),
             ))
             .child(buttons.flex_shrink_0());
         let mut bar = p.title_bar(theme::TITLEBAR_H, content);

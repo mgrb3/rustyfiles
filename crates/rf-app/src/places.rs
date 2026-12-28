@@ -70,6 +70,12 @@ pub fn pin_title(pin: &Pinned, names: &[(PathBuf, String)]) -> String {
     }
 }
 
+/// The name a folder of a sidebar group is shown with: the one the user gave it (`Settings::pinned_names`), else its own.
+/// Only pins read that list, so a folder that stood in a group and was not pinned could not be given a name (issue 4628).
+pub fn group_folder_title(path: &std::path::Path, names: &[(PathBuf, String)]) -> String {
+    names.iter().find(|(p, _)| p == path).map_or_else(|| rf_core::history::pin_name(path), |(_, name)| name.clone())
+}
+
 #[cfg(test)]
 mod pin_label_tests {
     use std::path::Path;
@@ -94,6 +100,13 @@ mod pin_label_tests {
     fn a_pin_named_after_its_folder_keeps_that_name() {
         let pin = super::Pinned { title: "Test".to_string(), path: std::path::PathBuf::from(r"C:\work\Test"), icon: super::L::Folder, shell_icon: None };
         assert_eq!(super::pin_title(&pin, &[]), "Test");
+    }
+
+    #[test]
+    fn a_group_folder_shows_the_name_the_user_gave_it() {
+        let names = [(std::path::PathBuf::from(r"C:\work\a"), "Client".to_string())];
+        assert_eq!(super::group_folder_title(Path::new(r"C:\work\a"), &names), "Client");
+        assert_eq!(super::group_folder_title(Path::new(r"C:\work\b"), &names), "b");
     }
 
     #[test]
@@ -921,6 +934,7 @@ impl Places {
                 first_recent_now: false,
             };
         this.refresh(cx);
+        this.refresh_recycle_icon(cx);
         this.watch_recent(cx);
         // the drives the user hides (Settings > Files and folders, a drive's own menu) leave and come back at once
         let mut hidden = rf_win::drives::hidden();
@@ -1446,13 +1460,6 @@ fn pin_names_after(names: &[(PathBuf, String)], from: &std::path::Path, to: Opti
     })
 }
 
-/// The names given to pins follow a folder renamed, moved or deleted in rustyfiles.
-pub fn pin_names_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::Path>) {
-    if let Some(next) = pin_names_after(&cx.global::<crate::settings::Settings>().pinned_names, from, to) {
-        crate::settings::update(cx, move |s| s.pinned_names = next);
-    }
-}
-
 /// Whether a pinned folder with these Windows attributes is listed: the same rule a folder listing
 /// applies (`rf_core::Filter`), so a hidden pin follows "Show hidden items" and a hidden system pin
 /// also follows "Show protected operating system files" (issue 5075). Pure.
@@ -1511,6 +1518,23 @@ pub fn pins_follow(cx: &mut App, from: &std::path::Path, to: Option<&std::path::
     if let Some(to) = to {
         crate::organizer::follow(cx, &[(from.to_path_buf(), to.to_path_buf())]);
     }
+}
+
+/// [`pins_follow`] for a folder renamed in the sidebar, where `shown` are the pins that stand there.
+///
+/// WHY not a list of its own there: what was added to `pins_follow` later (the layout, the bookmarks, the rules) did not follow a
+/// rename made in the sidebar.
+pub fn shown_pins_follow(cx: &mut App, shown: Vec<PathBuf>, from: &std::path::Path, to: &std::path::Path) {
+    if default_pin_goes(cx.global::<crate::settings::Settings>(), &shown, from) {
+        crate::settings::update(cx, move |s| s.pinned = Some(shown));
+    }
+    pins_follow(cx, from, Some(to));
+}
+
+/// Whether a rename of `from` touches one of the default pins. They are in no setting, so they have to become the user's own list
+/// before the renamed one can follow.
+fn default_pin_goes(s: &crate::settings::Settings, shown: &[PathBuf], from: &std::path::Path) -> bool {
+    s.pinned.is_none() && shown.iter().any(|p| p.starts_with(from))
 }
 
 /// What is pinned by an address follows a folder of a connected share, which is renamed or deleted by its path (issue 6358).
@@ -1940,6 +1964,19 @@ mod pins_follow_tests {
     }
 
     #[test]
+    fn a_default_pin_renamed_in_the_sidebar_makes_the_pins_the_users_own() {
+        let p = |name: &str| Path::new("top").join(name);
+        let shown = vec![p("a"), p("b")];
+        let mut s = crate::settings::Settings { pinned: None, ..Default::default() };
+        assert!(!super::default_pin_goes(&s, &shown, &p("x")), "a folder of the tree that is no pin: they stay the defaults");
+        assert!(super::default_pin_goes(&s, &shown, &p("a")));
+        s.pinned = Some(shown.clone());
+        assert!(super::follow_in(&mut s, &p("a"), Some(&p("c"))));
+        assert_eq!(s.pinned, Some(vec![p("c"), p("b")]));
+        assert!(!super::default_pin_goes(&s, &shown, &p("b")), "the user's own list is not replaced by what is shown");
+    }
+
+    #[test]
     fn a_pin_goes_with_its_folder_or_follows_it() {
         let pins = vec![PathBuf::from(r"C:\a\Work"), PathBuf::from(r"C:\a\Work\inner"), PathBuf::from(r"D:\Photos")];
         assert_eq!(pins_after(&pins, Path::new(r"C:\a\Work"), None), Some(vec![PathBuf::from(r"D:\Photos")]), "deleted: it and what was inside go");
@@ -2151,6 +2188,15 @@ pub(crate) fn recycle_icon_state(recycle_full: Option<bool>) -> u8 {
     recycle_full.map_or(0, |full| if full { 2 } else { 1 })
 }
 
+/// The sidebar's own icon of the Recycle Bin and its names in an icon pack: a filled one while something is in the bin.
+pub(crate) fn recycle_look(recycle_full: Option<bool>) -> (rf_ui::IconName, &'static [&'static str]) {
+    if recycle_full == Some(true) {
+        (rf_ui::IconName::TrashFull, &["user-trash-full", "user-trash"])
+    } else {
+        (rf_ui::IconName::Trash, &["user-trash"])
+    }
+}
+
 fn apply_recycle_full(current: &mut Option<bool>, full: bool) -> bool {
     if *current == Some(full) {
         return false;
@@ -2193,10 +2239,13 @@ mod steady_device_tests {
     fn recycle_icon_state_tracks_transitions_from_full_to_empty() {
         let mut full = None;
         assert_eq!(super::recycle_icon_state(full), 0);
+        assert_eq!(super::recycle_look(full).0, rf_ui::IconName::Trash, "not known yet");
         assert!(super::apply_recycle_full(&mut full, true));
+        assert_eq!(super::recycle_look(full).0, rf_ui::IconName::TrashFull);
         assert_eq!(super::recycle_icon_state(full), 2);
         assert!(!super::apply_recycle_full(&mut full, true));
         assert!(super::apply_recycle_full(&mut full, false));
+        assert_eq!(super::recycle_look(full).0, rf_ui::IconName::Trash);
         assert_eq!(super::recycle_icon_state(full), 1);
     }
 }

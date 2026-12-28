@@ -163,15 +163,14 @@ impl Render for ShelfView {
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().text_xs().overflow_hidden().text_ellipsis().whitespace_nowrap().child(crate::rtl::display_text(&name)))
+                                .child(crate::rtl::cut_name(div().text_xs().overflow_hidden().whitespace_nowrap(), crate::rtl::display_text(&name)))
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(p.text_tertiary)
                                         .overflow_hidden()
-                                        .text_ellipsis()
                                         .whitespace_nowrap()
-                                        .child(crate::rtl::display_text(&parent)),
+                                        .map(|d| crate::rtl::cut_name(d, crate::rtl::display_text(&parent))),
                                 ),
                         )
                         .child(

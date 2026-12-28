@@ -1086,8 +1086,32 @@ fn path_item(path: PathBuf, dir: bool) -> Item {
     }
 }
 
+/// The letter of a query that names a whole drive: "C:", and "C:\" with it.
+#[cfg(windows)]
+fn typed_drive(query: &str) -> Option<char> {
+    let mut letters = query.trim().chars();
+    let letter = letters.next().filter(char::is_ascii_alphabetic)?;
+    matches!(letters.as_str(), ":" | ":\\" | ":/").then_some(letter)
+}
+
+/// How long a typed drive may take to tell its name.
+#[cfg(windows)]
+const DRIVE_WAIT: Duration = Duration::from_millis(300);
+
+/// The drive a query names, under its name in the sidebar. WHY "C:" too: it is what a drive is called, and it found only the web
+/// search. (For Windows it is the folder the program was last in on that drive, which a search box has none of.)
+#[cfg(windows)]
+fn typed_drive_item(query: &str) -> Option<Item> {
+    let drive = rf_win::drives::drive_within(typed_drive(query)?, DRIVE_WAIT)?;
+    Some(Item { title: crate::places::drive_name(&drive), ..path_item(drive.root, true) })
+}
+
 /// Resolve a complete drive path directly, even when it has not been indexed.
 fn direct_file_path(query: &str) -> Option<Item> {
+    #[cfg(windows)]
+    if typed_drive(query).is_some() {
+        return typed_drive_item(query);
+    }
     let path = typed_drive_path(query)?;
     let metadata = std::fs::metadata(&path).ok()?;
     (metadata.is_file() || metadata.is_dir()).then(|| path_item(path, metadata.is_dir()))
@@ -2877,6 +2901,22 @@ mod tests {
         assert!(missing.is_none());
         assert!(super::direct_file_path(r"sample image.png").is_none());
         assert!(super::direct_file_path(r"C:sample image.png").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_drive_is_found_by_its_letter_and_colon() {
+        let letter = std::env::var("SystemDrive").unwrap().to_ascii_uppercase();
+        let root = std::path::PathBuf::from(format!("{letter}\\"));
+        for query in [letter.clone(), letter.to_lowercase(), format!(" {letter} "), format!("{letter}\\"), format!("{letter}/")] {
+            let found = search(&query, WebSearch::Google, false, false, false).items;
+            assert_eq!(found[0].target, Target::Path { path: root.clone(), dir: true }, "{query:?}");
+            assert!(found[0].title.contains(&format!("({letter})")), "{:?}", found[0].title);
+        }
+        // a letter alone, and a name after the colon, are left to the search
+        for query in ["c", ":", "1:", "cc:", "C:x", "C::"] {
+            assert_eq!(super::typed_drive(query), None, "{query:?}");
+        }
     }
 
     #[test]
