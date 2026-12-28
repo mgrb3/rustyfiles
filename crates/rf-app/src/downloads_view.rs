@@ -231,8 +231,9 @@ fn fetch(rpc: &Option<Rpc>, allow_autostart: bool, expanded: &[String]) -> (Opti
     let next = crate::hyperdownload::running()
         .or_else(|| (allow_autostart && crate::hyperdownload::has_unfinished_jobs()).then(|| crate::hyperdownload::connect().ok()).flatten());
     let Some(r) = next else { return (None, None) };
-    let list = list_of(&r, expanded).unwrap_or_default();
-    (Some(r), Some(list))
+    // (no answer to the list is not an empty one: the page keeps what it shows)
+    let list = list_of(&r, expanded);
+    (Some(r), list)
 }
 
 /// `None` when it does not answer: a list with a part missing would look as if downloads had gone.
@@ -682,6 +683,57 @@ impl QueuePower {
     }
 }
 
+/// What "When queue finishes" goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueState {
+    /// Nothing has run since it was chosen.
+    Idle,
+    /// Downloads run, or wait for their turn.
+    Running,
+    /// Nothing runs, and not because all is done: the computer stays on.
+    Held,
+    Finished,
+}
+
+/// The downloads that ran since "When queue finishes" was chosen. Paused or failed ones counted as finished, and the computer was
+/// turned off with everything still to download.
+#[derive(Default)]
+struct QueueWatch {
+    /// ... and whether each was paused when last seen.
+    ran: std::collections::HashMap<String, bool>,
+}
+
+impl QueueWatch {
+    /// Those that ran and are not in the list any more: they ended, one way or another.
+    fn left(&self, live: &[Live]) -> Vec<String> {
+        self.ran.iter().filter(|(gid, paused)| !**paused && !live.iter().any(|d| d.gid == **gid)).map(|(gid, _)| gid.clone()).collect()
+    }
+
+    /// `failed`: those of `left` that ended with an error.
+    fn look(&mut self, live: &[Live], failed: &std::collections::HashSet<String>) -> QueueState {
+        let mut running = false;
+        for d in live {
+            if !d.seeding && matches!(d.status.as_str(), "active" | "waiting") {
+                running = true;
+                self.ran.insert(d.gid.clone(), false);
+            } else if let Some(paused) = self.ran.get_mut(&d.gid) {
+                *paused = !d.seeding && !d.seed_paused;
+            }
+        }
+        // (one that was paused and then taken off the list was given up, not finished)
+        self.ran.retain(|gid, paused| !*paused || live.iter().any(|d| d.gid == *gid));
+        if running {
+            QueueState::Running
+        } else if self.ran.is_empty() {
+            QueueState::Idle
+        } else if self.ran.values().any(|paused| *paused) || self.ran.keys().all(|gid| failed.contains(gid)) {
+            QueueState::Held
+        } else {
+            QueueState::Finished
+        }
+    }
+}
+
 pub struct DownloadsView {
     rpc: Option<Rpc>,
     /// `None`: the add-on is not running.
@@ -742,7 +794,7 @@ pub struct DownloadsView {
     tracker_peers: Option<Value>,
     /// "When queue finishes…": what to do, whether a download ran since it was chosen, and the seconds left before it is done.
     queue_power: QueuePower,
-    queue_armed: bool,
+    queue_watch: QueueWatch,
     queue_waiting_extract: bool,
     power_countdown: Option<(QueuePower, u32)>,
     hibernate_offered: bool,
@@ -796,7 +848,8 @@ impl DownloadsView {
                 if limits_due {
                     last_limits = Some(std::time::Instant::now());
                 }
-                let (rpc, live, trk_data, limits_new) = cx
+                let watched = this.update(cx, |v, _| (v.queue_power != QueuePower::Off).then(|| v.queue_watch.ran.clone())).ok().flatten();
+                let (rpc, live, trk_data, limits_new, failed) = cx
                     .background_executor()
                     .spawn(async move {
                         let (r, l) = fetch(&rpc, allow_autostart, &expanded);
@@ -805,10 +858,16 @@ impl DownloadsView {
                             (g, trackers, peers)
                         });
                         let limits_new = limits_due && crate::hyperdownload::look_at_limits(r.as_ref());
-                        (r, l, trk, limits_new)
+                        let ended = watched.zip(l.as_deref()).map(|(ran, live)| QueueWatch { ran }.left(live)).unwrap_or_default();
+                        let is_error = |gid: &String| {
+                            r.as_ref().and_then(|r| r.call("aria2.tellStatus", vec![json!(gid)]).ok()).is_some_and(|s| s.get("status").and_then(Value::as_str) == Some("error"))
+                        };
+                        let failed: std::collections::HashSet<String> = ended.into_iter().filter(is_error).collect();
+                        (r, l, trk, limits_new, failed)
                     })
                     .await;
                 let reload = this.update(cx, |v, cx| {
+                    let live = if live.is_none() && rpc.is_some() { v.live.clone() } else { live };
                     v.rpc = rpc;
                     if limits_new {
                         cx.notify();
@@ -889,21 +948,25 @@ impl DownloadsView {
                         cx.notify();
                     }
                     // "When queue finishes…": the countdown starts when nothing is left to download
-                    let any_active_dl = v.live.as_ref().is_some_and(|l| l.iter().any(|d| !d.seeding && matches!(d.status.as_str(), "active" | "waiting")));
+                    // (an add-on that does not answer has not finished: the computer stays on)
+                    let queue = match (&v.live, v.queue_power) {
+                        (_, QueuePower::Off) => QueueState::Idle,
+                        (Some(live), _) => v.queue_watch.look(live, &failed),
+                        (None, _) if v.power_countdown.is_some() => QueueState::Finished,
+                        (None, _) => QueueState::Idle,
+                    };
                     if v.queue_power == QueuePower::Off {
-                        v.queue_armed = false;
+                        v.queue_watch = QueueWatch::default();
                         v.queue_waiting_extract = false;
                         v.power_countdown = None;
                         last_countdown_tick = None;
-                    } else if any_active_dl {
-                        v.queue_armed = true;
+                    } else if matches!(queue, QueueState::Running | QueueState::Held) {
                         v.queue_waiting_extract = false;
                         if v.power_countdown.take().is_some() {
                             last_countdown_tick = None;
                             cx.notify();
                         }
-                    } else if v.queue_armed && (v.live.is_some() || v.power_countdown.is_some()) {
-                        // (an add-on that does not answer has not finished: the computer stays on)
+                    } else if queue == QueueState::Finished {
                         if crate::hyperdownload::active_auto_extracts() > 0 {
                             if !v.queue_waiting_extract {
                                 v.queue_waiting_extract = true;
@@ -924,7 +987,7 @@ impl DownloadsView {
                                         last_countdown_tick = Some(std::time::Instant::now());
                                         if secs <= 1 {
                                             v.power_countdown = None;
-                                            v.queue_armed = false;
+                                            v.queue_watch = QueueWatch::default();
                                             v.queue_power = QueuePower::Off;
                                             if let Some(dock_act) = act.to_dock_action() {
                                                 std::thread::spawn(move || {
@@ -1066,7 +1129,7 @@ impl DownloadsView {
             tracker_meta: None,
             tracker_peers: None,
             queue_power: QueuePower::Off,
-            queue_armed: false,
+            queue_watch: QueueWatch::default(),
             queue_waiting_extract: false,
             power_countdown: None,
             hibernate_offered,
@@ -1425,8 +1488,7 @@ impl DownloadsView {
     /// progress, undo and the open folders behave as in every other view. Rows whose file is gone already just leave the list.
     fn delete_done(&mut self, paths: Vec<PathBuf>, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
         // (what the last look at the disk found: no file check on the interface thread)
-        let there = |p: &PathBuf| self.history.iter().position(|e| &e.path == p).and_then(|i| self.there.get(i).copied()).unwrap_or(true);
-        let (paths, gone): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(there);
+        let (paths, gone): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| self.is_there(p));
         if !gone.is_empty() {
             cx.background_executor().spawn(async move { hd_history::forget_many(&gone) }).detach();
         }
@@ -2214,10 +2276,15 @@ impl DownloadsView {
         cx.notify();
     }
 
+    /// Whether a finished download's file was still there when the page last looked.
+    fn is_there(&self, path: &std::path::Path) -> bool {
+        self.history.iter().position(|e| e.path == path).and_then(|i| self.there.get(i).copied()).unwrap_or(true)
+    }
+
     fn move_seeding_to_folder(&mut self, d: Live, cx: &mut Context<Self>) {
         let Some(rpc) = self.rpc.clone() else { return };
         let gid = d.gid.clone();
-        let rpc_q = rpc.clone();
+        let rpc_q = rpc;
         let cfg_dir = crate::hyperdownload::download_folder(cx.global::<crate::settings::Settings>());
         cx.spawn(async move |_, cx| {
             let info = cx
@@ -2259,11 +2326,6 @@ impl DownloadsView {
                             }
                         }
                     }
-                    let was_root_dir = tdir.as_deref().is_some_and(|td| {
-                        let a = td.to_string_lossy().replace('/', "\\");
-                        let b = primary.to_string_lossy().replace('/', "\\");
-                        a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
-                    });
                     // For flat multi-file torrents (primary is a file while >1 selected files exist on disk), move all selected files.
                     let srcs = if primary.is_file() && selected_paths.len() > 1 {
                         selected_paths
@@ -2284,18 +2346,13 @@ impl DownloadsView {
                     };
                     let sel_opt = (!selected_indices.is_empty()).then_some(selected_indices);
                     let hash = v.get("infoHash").and_then(Value::as_str).unwrap_or_default().to_string();
-                    Some((srcs, tdir, was_root_dir, name, source, sel_opt, hash))
+                    let torrent_name = v.pointer("/bittorrent/info/name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let file_count = v.get("files").and_then(Value::as_array).map_or(0, Vec::len);
+                    Some((srcs, StopSeedInfo { rpc: rpc_q, gid, hash, name, size: d.total, source, selected_files: sel_opt, dir: tdir?, torrent_name, file_count }))
                 })
                 .await;
-            let Some((srcs, tdir, was_root_dir, name, source, sel_opt, hash)) = info else { return };
-            let orig_dir = tdir.clone().unwrap_or_default();
-            let _ = cx.update(|cx| {
-                move_paths_to_folder(
-                    srcs,
-                    Some(StopSeedInfo { rpc, gid: d.gid, hash, name, size: d.total, source, selected_files: sel_opt, base_dir: tdir, was_root_dir, orig_dir }),
-                    cx,
-                );
-            });
+            let Some((srcs, stop_seed)) = info else { return };
+            let _ = cx.update(|cx| move_paths_to_folder(srcs, Some(stop_seed), cx));
         })
         .detach();
     }
@@ -3736,7 +3793,7 @@ impl Render for DownloadsView {
                                 .on_click(move |_, _, cx| {
                                     let _ = m.update(cx, |v, cx| {
                                         v.power_countdown = None;
-                                        v.queue_armed = false;
+                                        v.queue_watch = QueueWatch::default();
                                         v.queue_power = QueuePower::Off;
                                         cx.notify();
                                     });
@@ -3997,7 +4054,7 @@ impl DownloadsView {
                 .on_click(move |_, _, cx| {
                     let _ = m.update(cx, |v, cx| {
                         v.queue_power = v.queue_power.next(hib_ok);
-                        v.queue_armed = false;
+                        v.queue_watch = QueueWatch::default();
                         v.power_countdown = None;
                         v.queue_waiting_extract = false;
                         cx.notify();
@@ -4161,7 +4218,7 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, expanded: bo
     };
     let eta = d.eta.filter(|_| !paused && !d.reconnecting && d.speed > 0).map(eta_text).unwrap_or_default();
     let caption = if d.awaiting_dir {
-        t!("Varsayılan klasör onayı bekleniyor (varsayılanı kullanmak için Oynat'a basın)").to_string()
+        t!("Kaydedileceği klasör bekleniyor (seçmek için Oynat'a basın)").to_string()
     } else if d.searching {
         t!("Eşler aranıyor…").to_string()
     } else if d.choosing {
@@ -5400,7 +5457,8 @@ impl Reseed {
 
     /// Adds it again for the files in `dir`: they are checked, and it seeds from there. Its new GID.
     fn start(&self, ss: &StopSeedInfo, dir: &std::path::Path) -> Result<String, String> {
-        let mut options = json!({ "dir": dir.display().to_string(), "hd-ask-files": "false" });
+        let mut options = crate::hyperdownload::torrent_dir_options(dir, &ss.torrent_name, ss.file_count);
+        options["hd-ask-files"] = json!("false");
         if let Some(files) = ss.selected_files.as_ref().filter(|f| !f.is_empty()) {
             options["select-file"] = json!(files.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(","));
         }
@@ -5431,9 +5489,27 @@ struct StopSeedInfo {
     size: u64,
     source: String,
     selected_files: Option<Vec<usize>>,
-    base_dir: Option<PathBuf>,
-    was_root_dir: bool,
-    orig_dir: PathBuf,
+    /// Where its files lie now, by their paths in the torrent.
+    dir: PathBuf,
+    torrent_name: String,
+    /// Files in the torrent, those that were not chosen included.
+    file_count: usize,
+}
+
+/// Where the files `srcs` of the torrent `name` (it has `count`, and lies in `dir`) go when it is moved to `dest`: each move, and the folder the torrent then lies in. Every file
+/// keeps its place in the torrent, and a folder with the torrent's name goes along: hyperdownload looks for the files there, and
+/// downloads again what it does not find.
+fn torrent_moves(srcs: &[PathBuf], dir: &std::path::Path, name: &str, count: usize, dest: &std::path::Path) -> Option<(Vec<(PathBuf, PathBuf)>, PathBuf)> {
+    if let [whole] = srcs
+        && whole == dir
+    {
+        let to = dest.join(whole.file_name()?);
+        return Some((vec![(whole.clone(), to.clone())], to));
+    }
+    let own_folder = count > 1 && dir.file_name().is_some_and(|n| n == name);
+    let root = if own_folder { dest.join(name) } else { dest.to_path_buf() };
+    let moves = srcs.iter().map(|s| Some((s.clone(), root.join(s.strip_prefix(dir).ok()?)))).collect::<Option<Vec<_>>>()?;
+    Some((moves, root))
 }
 
 /// Moves one or more files/folders to a user-picked destination folder through the Status Center.
@@ -5460,29 +5536,20 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                 cx,
                 title,
                 move |t: Arc<rf_win::fileops::Tracker>| {
-                    let base = stop_seed.as_ref().and_then(|s| s.base_dir.as_ref());
-                    let preserve_rel = stop_seed.is_some() && srcs.len() > 1 && base.is_some();
-                    let candidates: Vec<(PathBuf, PathBuf)> = srcs
-                        .iter()
-                        .filter(|src| src.exists())
-                        .filter_map(|src| {
-                            let dest = if preserve_rel
-                                && let Some(b) = base
-                                && let Ok(rel) = src.strip_prefix(b)
-                            {
-                                dest_dir.join(rel)
-                            } else {
-                                dest_dir.join(src.file_name()?)
-                            };
-                            if is_same_or_inside(src, &dest) || dest.exists() {
-                                log::warn!("move skipped for {:?} -> {:?}: invalid or already exists", src, dest);
-                                return None;
-                            }
-                            Some((src.clone(), dest))
-                        })
-                        .collect();
+                    let srcs: Vec<PathBuf> = srcs.into_iter().filter(|src| src.exists()).collect();
+                    let plain = || srcs.iter().map(|s| Some((s.clone(), dest_dir.join(s.file_name()?)))).collect::<Option<Vec<_>>>();
+                    let (candidates, new_dir) = match &stop_seed {
+                        Some(ss) => torrent_moves(&srcs, &ss.dir, &ss.torrent_name, ss.file_count, &dest_dir),
+                        None => plain().map(|moves| (moves, dest_dir.clone())),
+                    }
+                    .unwrap_or_default();
                     if candidates.is_empty() {
                         return Ok(false);
+                    }
+                    // Looked at before anything is moved. (A torrent went on without the file whose name was taken, and then wrote over
+                    // the other file of that name.)
+                    if let Some((_, taken)) = candidates.iter().find(|(_, dest)| std::fs::symlink_metadata(dest).is_ok()) {
+                        anyhow::bail!("{}: {}", taken.display(), t!("zaten var"));
                     }
                     let cat_store = crate::hd_categories::load();
                     let total_items = candidates.len() as u32;
@@ -5543,7 +5610,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                                 log::warn!("{}: {e:#}", dest.display());
                             }
                         }
-                        assign(reseed.start(&ss, &ss.orig_dir));
+                        assign(reseed.start(&ss, &ss.dir));
                         return match error {
                             Some(e) => Err(e),
                             None => Ok(false),
@@ -5564,7 +5631,10 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                         finished_ms: hd_history::now_ms(),
                         category: seed_cat.clone(),
                     });
-                    let new_dir = if ss.was_root_dir && primary_dest.is_dir() && !preserve_rel { primary_dest } else { dest_dir };
+                    // (its own folder is empty now, unless something else lies in it: that is not removed)
+                    if new_dir != dest_dir {
+                        let _ = std::fs::remove_dir(&ss.dir);
+                    }
                     assign(reseed.start(&ss, &new_dir));
                     Ok(true)
                 },
@@ -5575,6 +5645,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
     .detach();
 }
 
+/// `there`: any of the selected files is still on the disk, as last looked at in the background (a sleeping drive held the window up).
 fn show_done_menu(
     e: Entry,
     selected_paths: Vec<PathBuf>,
@@ -5602,7 +5673,7 @@ fn show_done_menu(
             cx.defer(move |cx| crate::workspace::show_in_folder_from(from, &file, cx));
         }));
     }
-    if (!multi && there) || (multi && target_paths.iter().any(|p| p.exists())) {
+    if there {
         let move_list = target_paths.clone();
         let entry_for_seed = e.clone();
         let me_mv = me_ctx.clone();
@@ -5691,6 +5762,7 @@ fn show_done_menu(
         // Always use the parent directory so wrapped folder torrents (`Downloads\Show`) resume in `Downloads`
         // instead of re-downloading into `Downloads\Show\Show`.
         let dir = e.path.parent().map(PathBuf::from).unwrap_or_default();
+        let kept = e.path.clone();
         let cat = cached_cat.clone();
         items.push(Item::action(t!("Paylaşımı sürdür"), icon(L::Upload), move |_, cx| {
             let d = if dir.as_os_str().is_empty() {
@@ -5698,7 +5770,7 @@ fn show_done_menu(
             } else {
                 dir.clone()
             };
-            crate::hyperdownload::resume_seeding(src.clone(), d, cat.clone(), cx);
+            crate::hyperdownload::resume_seeding(src.clone(), kept.clone(), d, cat.clone(), cx);
         }));
     }
     let has_url = !multi && !e.source.is_empty() && !is_gid(&e.source) && crate::hyperdownload::is_link(&e.source);
@@ -5772,7 +5844,7 @@ fn show_done_menu(
     if !items.is_empty() {
         items.push(Item::Separator);
     }
-    if (!multi && there) || (multi && target_paths.iter().any(|p| p.exists())) {
+    if there {
         let del_list = target_paths.clone();
         let me_del = me_ctx.clone();
         items.push(Item::action(t!("Geri dönüşüm kutusuna taşı"), icon(L::Trash), move |window, cx| {
@@ -5822,7 +5894,7 @@ fn done_row(
         })
         .on_mouse_down(MouseButton::Right, move |ev: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
-            let (sel_paths, cats_menu, cached_cat) = m_ctx
+            let (sel_paths, any_there, cats_menu, cached_cat) = m_ctx
                 .update(cx, |v, cx| {
                     if !v.selected_done.contains(&p_ctx) {
                         v.selected.clear();
@@ -5834,10 +5906,11 @@ fn done_row(
                     }
                     let paths = v.visible_done_paths().into_iter().filter(|p| v.selected_done.contains(p)).collect::<Vec<_>>();
                     let cat = ctx_entry.category.clone().or_else(|| v.cat_store.for_path(&p_ctx).map(|c| c.id.clone()));
-                    (paths, v.cat_store.categories.clone(), cat)
+                    let any_there = paths.iter().any(|p| v.is_there(p));
+                    (paths, any_there, v.cat_store.categories.clone(), cat)
                 })
-                .unwrap_or_else(|_| (vec![p_ctx.clone()], Vec::new(), None));
-            show_done_menu(ctx_entry.clone(), sel_paths, there, cats_menu, cached_cat, m_ctx.clone(), ev.position, window, cx);
+                .unwrap_or_else(|_| (vec![p_ctx.clone()], there, Vec::new(), None));
+            show_done_menu(ctx_entry.clone(), sel_paths, any_there, cats_menu, cached_cat, m_ctx.clone(), ev.position, window, cx);
         })
         .when(there, |d| d.on_click(move |ev, _, cx| {
             if ev.click_count() >= 2 {
@@ -6040,8 +6113,61 @@ impl Global for OpenWindow {}
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own)
-    use super::{PeerRow, live_of, peer_row, source_tip};
+    use super::{Live, PeerRow, QueueState, QueueWatch, live_of, peer_row, source_tip, torrent_moves};
     use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_moved_torrent_is_found_where_it_was_moved_to() {
+        let dest = Path::new(r"E:\New");
+        let moved = |srcs: &[&str], dir: &str, count| {
+            let srcs: Vec<PathBuf> = srcs.iter().map(PathBuf::from).collect();
+            let (moves, root) = torrent_moves(&srcs, Path::new(dir), "Show", count, dest).unwrap();
+            // hyperdownload looks for each file at its old place in the torrent, below the new folder
+            for (src, to) in &moves {
+                assert_eq!(src.strip_prefix(dir).ok().filter(|r| !r.as_os_str().is_empty()).map_or(root.clone(), |r| root.join(r)), *to);
+            }
+            (moves[0].1.display().to_string(), crate::hyperdownload::torrent_dir_options(&root, "Show", count))
+        };
+        let adds_name = json!({ "dir": r"E:\New" });
+        let itself = |dir: &str| json!({ "dir": dir, "hd-own-folder": "false" });
+        // its own folder, and one file chosen of several in it
+        assert_eq!(moved(&[r"D:\Show"], r"D:\Show", 3), (r"E:\New\Show".into(), adds_name.clone()));
+        assert_eq!(moved(&[r"D:\Show\s1\a.mkv"], r"D:\Show", 3), (r"E:\New\Show\s1\a.mkv".into(), adds_name.clone()));
+        // a folder the user named, files that lie loose, and a torrent of one file
+        assert_eq!(moved(&[r"D:\Mine"], r"D:\Mine", 3), (r"E:\New\Mine".into(), itself(r"E:\New\Mine")));
+        assert_eq!(moved(&[r"D:\a.mkv", r"D:\b\c.mkv"], r"D:\", 3), (r"E:\New\a.mkv".into(), itself(r"E:\New")));
+        assert_eq!(moved(&[r"D:\a.mkv"], r"D:\", 1), (r"E:\New\a.mkv".into(), adds_name));
+    }
+
+    #[test]
+    fn a_paused_or_failed_queue_has_not_finished() {
+        let row = |gid: &str, status: &str, seeding: bool| Live { gid: gid.into(), status: status.into(), seeding, ..Default::default() };
+        let none = std::collections::HashSet::new();
+        let mut q = QueueWatch::default();
+        assert_eq!(q.look(&[row("old", "paused", false)], &none), QueueState::Idle, "nothing ran");
+        assert_eq!(q.look(&[row("a", "active", false), row("b", "waiting", false), row("old", "paused", false)], &none), QueueState::Running);
+        assert_eq!(q.look(&[row("a", "paused", false), row("b", "paused", false)], &none), QueueState::Held, "all paused by hand");
+        assert_eq!(q.look(&[row("a", "active", false), row("b", "paused", false)], &none), QueueState::Running);
+        assert_eq!(q.look(&[row("b", "paused", false)], &none), QueueState::Held);
+        assert_eq!(q.look(&[row("b", "active", false)], &none), QueueState::Running);
+        assert_eq!(q.look(&[row("b", "active", true), row("old", "paused", false)], &none), QueueState::Finished, "it seeds; the old one never ran");
+
+        // all of them failed: no reason to turn the computer off; some did: the rest is done
+        let mut q = QueueWatch::default();
+        q.look(&[row("a", "active", false), row("b", "active", false)], &none);
+        let mut left = q.left(&[]);
+        left.sort();
+        assert_eq!(left, ["a", "b"]);
+        assert_eq!(q.look(&[], &left.iter().cloned().collect()), QueueState::Held);
+        assert_eq!(q.look(&[], &["a".to_string()].into()), QueueState::Finished);
+
+        // paused, then taken off the list: given up
+        let mut q = QueueWatch::default();
+        q.look(&[row("a", "active", false)], &none);
+        q.look(&[row("a", "paused", false)], &none);
+        assert_eq!(q.look(&[], &none), QueueState::Idle);
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

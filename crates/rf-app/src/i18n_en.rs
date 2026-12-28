@@ -4591,7 +4591,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Henüz dosya yok.", "No files available yet."),
     ("seçildi", "selected"),
     ("Seçili torrent kaldırılsın mı?", "Remove the selected torrent?"),
-    ("Varsayılan klasör onayı bekleniyor (varsayılanı kullanmak için Oynat'a basın)", "Waiting for save folder confirmation (press Play to use default folder)"),
+    ("Kaydedileceği klasör bekleniyor (seçmek için Oynat'a basın)", "Waiting for a folder to save to (press Play to choose it)"),
     ("Filtre: Tümü → Torrentler → İndirilenler", "Filter: All → Torrents → Downloads"),
     ("Özel indirme hız sınırı: {limit}", "Download speed limit: {limit}"),
     ("Özel yükleme hız sınırı: {limit}", "Upload speed limit: {limit}"),

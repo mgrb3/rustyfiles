@@ -960,10 +960,10 @@ impl ChoiceView {
         let dir = self.effective_dir(cx);
         if self.cached_there.0 != dir {
             self.cached_there = (dir.clone(), None);
-            let (name, files) = (self.name.clone(), self.files.clone());
+            let files = self.files.clone();
             cx.spawn(async move |this, cx| {
                 let look = dir.clone();
-                let there = cx.background_executor().spawn(async move { crate::hyperdownload::torrent_bytes_there(&name, &files, &look) }).await;
+                let there = cx.background_executor().spawn(async move { crate::hyperdownload::torrent_bytes_in(&files, &look) }).await;
                 let _ = this.update(cx, |v, cx| {
                     if v.cached_there.0 == dir {
                         v.cached_there.1 = Some(there);

@@ -791,6 +791,15 @@ pub(crate) fn stop_and_remove_gids_mode(gids: &[String], delete_files: bool) {
     }
 }
 
+/// The file a web download made, once it has. Before that the path hyperdownload names is where it is going to be, and a file there is
+/// an older one of the user's with the same name: that went to the Recycle Bin when the download was stopped.
+fn finished_file(status: &Value) -> Option<PathBuf> {
+    let web = status.get("hdKind").and_then(Value::as_str) != Some("torrent");
+    let done = status.get("status").and_then(Value::as_str) == Some("complete");
+    let path = status.pointer("/files/0/path").and_then(Value::as_str).filter(|p| !p.is_empty() && !p.to_ascii_lowercase().ends_with(".hdpart"));
+    path.filter(|_| web && done).map(PathBuf::from)
+}
+
 /// Stops and removes direct HTTP downloads, handling the race where a download finishes while the confirm dialog is open
 /// (including when Status Center already recorded it in `hd_history` and removed the GID) by also forgetting its
 /// history entry and moving the completed file to the Recycle Bin.
@@ -810,16 +819,7 @@ pub(crate) fn stop_and_remove_http_gids_with_hints(items: &[(String, String, Str
         }
         match info {
             Some(v) => {
-                let was_complete = v.get("status").and_then(Value::as_str) == Some("complete");
-                let is_http = v.get("hdKind").and_then(Value::as_str) != Some("torrent");
-                if is_http
-                    && let Some(p) = v.pointer("/files/0/path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
-                {
-                    let is_final = !p.to_string_lossy().to_ascii_lowercase().ends_with(".hdpart");
-                    if was_complete || (is_final && p.is_file()) {
-                        completed_paths.push(p);
-                    }
-                }
+                completed_paths.extend(finished_file(&v));
             }
             None => {
                 if !url.is_empty() {
@@ -1449,7 +1449,14 @@ pub(crate) fn torrent_bytes_there(name: &str, files: &[(String, u64)], dir: &Pat
         0 | 1 => Some(dir.to_path_buf()),
         _ => safe_filename_component(name).map(|n| dir.join(n)),
     };
-    let Some(root) = root.filter(|r| r.is_dir()) else { return vec![0; files.len()] };
+    root.map_or_else(|| vec![0; files.len()], |root| torrent_bytes_in(files, &root))
+}
+
+/// The same when the files lie in `root` itself.
+pub(crate) fn torrent_bytes_in(files: &[(String, u64)], root: &Path) -> Vec<u64> {
+    if !root.is_dir() {
+        return vec![0; files.len()];
+    }
     files
         .iter()
         .map(|(path, len)| {
@@ -1458,6 +1465,26 @@ pub(crate) fn torrent_bytes_there(name: &str, files: &[(String, u64)], dir: &Pat
             rf_win::fileinfo::held_bytes(&file).unwrap_or(plain).min(*len)
         })
         .collect()
+}
+
+/// The options that put the files of the torrent `name` (it has `count`) into `root` itself. hyperdownload gives a torrent of several
+/// files a folder with its name in the one it is told, so a `root` of that name was made twice, `name\name`. A version that does not
+/// know "hd-own-folder" gets the usual case right as well.
+pub(crate) fn torrent_dir_options(root: &Path, name: &str, count: usize) -> Value {
+    if count > 1 {
+        if root.file_name().is_some_and(|n| n == name)
+            && let Some(parent) = root.parent()
+        {
+            return json!({ "dir": parent.display().to_string() });
+        }
+        return json!({ "dir": root.display().to_string(), "hd-own-folder": "false" });
+    }
+    json!({ "dir": root.display().to_string() })
+}
+
+/// Whether the category `id` saves torrents without a folder of their own. Reads the disk.
+fn saves_flat(id: Option<&str>) -> bool {
+    id.is_some_and(|id| crate::hd_categories::load().categories.iter().any(|c| c.id == id && c.subfolder_mode == "flat"))
 }
 
 /// Says no when what is still missing of a torrent's chosen files does not fit in `dir` (hyperdownload looks at web downloads only).
@@ -2971,6 +2998,18 @@ pub(crate) fn sanitize_filename_component(raw: &str) -> Option<String> {
     }
 }
 
+/// Whether nothing else than `names` (lower case) lies in `folder`; what Windows itself writes there does not count.
+fn holds_only(folder: &Path, names: &[String]) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut entries| {
+        entries.all(|e| {
+            e.is_ok_and(|e| {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                names.contains(&name) || matches!(name.as_str(), "desktop.ini" | "thumbs.db")
+            })
+        })
+    })
+}
+
 /// Resolves the actual on-disk path and display name for a completed/seeding torrent from its status JSON.
 /// Handles partial single-file downloads from a multi-file torrent, wrapped root folders, dedicated subfolders,
 /// and flat multi-file torrents saved directly inside Downloads (never returning Downloads itself).
@@ -2983,8 +3022,13 @@ pub(crate) fn resolve_torrent_place(
     let tname = v.pointer("/bittorrent/info/name").and_then(Value::as_str).and_then(sanitize_filename_component);
 
     let mut selected: Vec<(Vec<String>, PathBuf)> = Vec::new();
+    // what the torrent has at the top of its folder, files that were not chosen included
+    let mut tops: Vec<String> = Vec::new();
     if let Some(arr) = v.get("files").and_then(Value::as_array) {
         for f in arr {
+            if let Some(top) = f.get("path").and_then(Value::as_str).and_then(|p| p.split(['/', '\\']).find(|s| !s.is_empty())) {
+                tops.push(top.to_lowercase());
+            }
             let is_sel = f.get("selected").and_then(Value::as_str).is_none_or(|s| s != "false");
             if !is_sel {
                 continue;
@@ -3052,7 +3096,11 @@ pub(crate) fn resolve_torrent_place(
         }
         let is_excluded_root = is_excluded_path(&tdir);
         let tdir_fname = tdir.file_name().map(|n| n.to_string_lossy().into_owned());
-        if !is_excluded_root && tdir.parent().is_some() && tdir_fname.is_some() && tdir.exists() {
+        // (saved without a folder of its own, it lies among the user's other files: that folder is not the torrent's to move)
+        let own = || {
+            tdir_fname.as_deref().zip(tname.as_deref()).is_some_and(|(f, n)| f.eq_ignore_ascii_case(n)) || holds_only(&tdir, &tops)
+        };
+        if !is_excluded_root && tdir.parent().is_some() && tdir_fname.is_some() && tdir.exists() && own() {
             return Some((tdir, tname.or(tdir_fname).unwrap_or_default()));
         }
         if let Some((segs, full)) = selected.into_iter().find(|(_, p)| p.exists()) {
@@ -4758,13 +4806,15 @@ pub fn download_source(source: Source, dir: PathBuf, cx: &mut gpui::App) {
 }
 
 /// Re-adds a previously downloaded torrent to HyperDownload without prompting so it verifies existing files and resumes seeding.
-pub fn resume_seeding(source: String, dir: PathBuf, category: Option<String>, cx: &mut gpui::App) {
-    resume_seeding_with_files(source, dir, category, None, cx);
+/// `kept` is what was downloaded: a single file lies in `dir` itself, and hyperdownload would look for it in a folder of the torrent's.
+pub fn resume_seeding(source: String, kept: PathBuf, dir: PathBuf, category: Option<String>, cx: &mut gpui::App) {
+    resume_seeding_with_files(source, kept, dir, category, None, cx);
 }
 
 /// Re-adds a previously downloaded torrent directly via RPC (without creating a fake Status Center card or clobbering `finished_ms`).
 pub fn resume_seeding_with_files(
     source: String,
+    kept: PathBuf,
     dir: PathBuf,
     category: Option<String>,
     preselected_files: Option<Vec<usize>>,
@@ -4785,6 +4835,9 @@ pub fn resume_seeding_with_files(
                 "dir": dir.display().to_string(),
                 "hd-ask-files": "false",
             });
+            if kept.is_file() {
+                options["hd-own-folder"] = json!("false");
+            }
             if let Some(ref pre) = preselected_files
                 && !pre.is_empty()
             {
@@ -4970,6 +5023,9 @@ fn download_source_with_options_and_files(
             }
             if skip_ask {
                 options["hd-ask-files"] = json!("false");
+                if saves_flat(initial_category.as_deref()) {
+                    options["hd-own-folder"] = json!("false");
+                }
             }
             if let Some(h) = &sha256 {
                 options["checksum"] = json!(format!("sha-256={h}"));
@@ -5145,12 +5201,13 @@ fn download_source_with_options_and_files(
                         asked = true;
                         let n = |v: &Value| v.as_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                         let files: Vec<(String, u64)> = c["files"].as_array().map(|a| a.iter().map(|f| (f["path"].as_str().unwrap_or_default().to_string(), n(&f["length"]))).collect()).unwrap_or_default();
-                        let suggested: Vec<usize> = (0..files.len()).collect();
+                        let count = files.len();
+                        let suggested: Vec<usize> = (0..count).collect();
                         let (tx, rx) = std::sync::mpsc::channel();
                         let name = c["name"].as_str().unwrap_or_default().to_string();
                         let tdir = v.get("dir").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| dir.clone());
                         let cur_cat = crate::hd_categories::for_gid(&tracked_gid).or_else(|| active_category.clone());
-                        let _ = ask_tx.unbounded_send((name, tdir, files, suggested, cur_cat, tx));
+                        let _ = ask_tx.unbounded_send((name.clone(), tdir, files, suggested, cur_cat, tx));
                         let answer = loop {
                             if t.cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                 break None;
@@ -5166,7 +5223,7 @@ fn download_source_with_options_and_files(
                                 active_category = chosen_cat.clone();
                                 crate::hd_categories::assign_gid(&tracked_gid, chosen_cat.as_deref());
                                 let list: Vec<Value> = files.iter().map(|i| json!((i + 1).to_string())).collect();
-                                rpc.call("hd.choose", vec![json!(tracked_gid), json!(list), json!({ "dir": chosen_dir.display().to_string() })]).map_err(anyhow::Error::msg)?;
+                                rpc.call("hd.choose", vec![json!(tracked_gid), json!(list), torrent_dir_options(&chosen_dir, &name, count)]).map_err(anyhow::Error::msg)?;
                                 let _ = reveal_tx.unbounded_send(());
                             }
                             None => {
@@ -5556,9 +5613,30 @@ mod tests {
         let files = [("S1/a.mkv".to_string(), 300_000), ("b.mkv".to_string(), 400_000), ("c.mkv".to_string(), 100_000)];
         assert_eq!(torrent_bytes_there("Show", &files, &dir), [300_000, 100_000, 0]);
         assert_eq!(torrent_bytes_there("Other", &files, &dir), [0, 0, 0]);
+        assert_eq!(torrent_bytes_in(&files, &dir.join("Show")), [300_000, 100_000, 0]);
         // a torrent of one file lies in the folder itself; a longer file counts for no more than the torrent's
         assert_eq!(torrent_bytes_there("c.mkv", &[("c.mkv".to_string(), 60_000)], &dir), [60_000]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_a_download_leaves_an_older_file_of_its_name_alone() {
+        let of = |status: &str, kind: &str, path: &str| finished_file(&json!({ "status": status, "hdKind": kind, "files": [{ "path": path }] }));
+        assert_eq!(of("complete", "http", r"D:\a.zip"), Some(PathBuf::from(r"D:\a.zip")));
+        for unfinished in ["paused", "active", "waiting", "error"] {
+            assert_eq!(of(unfinished, "http", r"D:\a.zip"), None, "{unfinished}");
+        }
+        assert_eq!(of("complete", "torrent", r"D:\a.zip"), None);
+        assert_eq!(of("complete", "http", ""), None);
+    }
+
+    #[test]
+    fn a_torrent_gets_its_folder_once() {
+        let opts = |root: &str, count| torrent_dir_options(Path::new(root), "Show", count);
+        assert_eq!(opts(r"D:\TV\Show", 3), json!({ "dir": r"D:\TV" }), "hyperdownload adds the name");
+        assert_eq!(opts(r"D:\TV\Mine", 3), json!({ "dir": r"D:\TV\Mine", "hd-own-folder": "false" }));
+        assert_eq!(opts(r"D:\TV", 3), json!({ "dir": r"D:\TV", "hd-own-folder": "false" }));
+        assert_eq!(opts(r"D:\TV\Show", 1), json!({ "dir": r"D:\TV\Show" }), "one file gets no folder");
     }
 
     #[test]
@@ -5956,6 +6034,17 @@ mod tests {
         assert_ne!(flat_res.0, downloads);
         assert_eq!(flat_res.0, ep1);
         assert_eq!(flat_res.1, "FlatPack");
+
+        // (e) A folder of another name is the torrent's while nothing else lies in it: the user's own folder is never moved along
+        let named = tmp.join("Named");
+        std::fs::create_dir_all(&named).unwrap();
+        std::fs::write(named.join("ep01.mkv"), b"x").unwrap();
+        std::fs::write(named.join("ep02.mkv"), b"x").unwrap();
+        let mut v_named = v_flat.clone();
+        v_named["dir"] = json!(named.display().to_string());
+        assert_eq!(resolve_torrent_place(&v_named, None, &roots).unwrap().0, named);
+        std::fs::write(named.join("my thesis.docx"), b"x").unwrap();
+        assert_eq!(resolve_torrent_place(&v_named, None, &roots).unwrap().0, named.join("ep01.mkv"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
