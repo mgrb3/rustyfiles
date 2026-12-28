@@ -4218,7 +4218,7 @@ fn live_row(d: &Live, cat: Option<&crate::hd_categories::Category>, expanded: bo
     };
     let eta = d.eta.filter(|_| !paused && !d.reconnecting && d.speed > 0).map(eta_text).unwrap_or_default();
     let caption = if d.awaiting_dir {
-        t!("Varsayılan klasör onayı bekleniyor (varsayılanı kullanmak için Oynat'a basın)").to_string()
+        t!("Kaydedileceği klasör bekleniyor (seçmek için Oynat'a basın)").to_string()
     } else if d.searching {
         t!("Eşler aranıyor…").to_string()
     } else if d.choosing {
