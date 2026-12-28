@@ -2217,7 +2217,7 @@ impl DownloadsView {
     fn move_seeding_to_folder(&mut self, d: Live, cx: &mut Context<Self>) {
         let Some(rpc) = self.rpc.clone() else { return };
         let gid = d.gid.clone();
-        let rpc_q = rpc.clone();
+        let rpc_q = rpc;
         let cfg_dir = crate::hyperdownload::download_folder(cx.global::<crate::settings::Settings>());
         cx.spawn(async move |_, cx| {
             let info = cx
@@ -2259,11 +2259,6 @@ impl DownloadsView {
                             }
                         }
                     }
-                    let was_root_dir = tdir.as_deref().is_some_and(|td| {
-                        let a = td.to_string_lossy().replace('/', "\\");
-                        let b = primary.to_string_lossy().replace('/', "\\");
-                        a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
-                    });
                     // For flat multi-file torrents (primary is a file while >1 selected files exist on disk), move all selected files.
                     let srcs = if primary.is_file() && selected_paths.len() > 1 {
                         selected_paths
@@ -2284,18 +2279,13 @@ impl DownloadsView {
                     };
                     let sel_opt = (!selected_indices.is_empty()).then_some(selected_indices);
                     let hash = v.get("infoHash").and_then(Value::as_str).unwrap_or_default().to_string();
-                    Some((srcs, tdir, was_root_dir, name, source, sel_opt, hash))
+                    let torrent_name = v.pointer("/bittorrent/info/name").and_then(Value::as_str).unwrap_or_default().to_string();
+                    let file_count = v.get("files").and_then(Value::as_array).map_or(0, Vec::len);
+                    Some((srcs, StopSeedInfo { rpc: rpc_q, gid, hash, name, size: d.total, source, selected_files: sel_opt, dir: tdir?, torrent_name, file_count }))
                 })
                 .await;
-            let Some((srcs, tdir, was_root_dir, name, source, sel_opt, hash)) = info else { return };
-            let orig_dir = tdir.clone().unwrap_or_default();
-            let _ = cx.update(|cx| {
-                move_paths_to_folder(
-                    srcs,
-                    Some(StopSeedInfo { rpc, gid: d.gid, hash, name, size: d.total, source, selected_files: sel_opt, base_dir: tdir, was_root_dir, orig_dir }),
-                    cx,
-                );
-            });
+            let Some((srcs, stop_seed)) = info else { return };
+            let _ = cx.update(|cx| move_paths_to_folder(srcs, Some(stop_seed), cx));
         })
         .detach();
     }
@@ -5400,7 +5390,8 @@ impl Reseed {
 
     /// Adds it again for the files in `dir`: they are checked, and it seeds from there. Its new GID.
     fn start(&self, ss: &StopSeedInfo, dir: &std::path::Path) -> Result<String, String> {
-        let mut options = json!({ "dir": dir.display().to_string(), "hd-ask-files": "false" });
+        let mut options = crate::hyperdownload::torrent_dir_options(dir, &ss.torrent_name, ss.file_count);
+        options["hd-ask-files"] = json!("false");
         if let Some(files) = ss.selected_files.as_ref().filter(|f| !f.is_empty()) {
             options["select-file"] = json!(files.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(","));
         }
@@ -5431,9 +5422,27 @@ struct StopSeedInfo {
     size: u64,
     source: String,
     selected_files: Option<Vec<usize>>,
-    base_dir: Option<PathBuf>,
-    was_root_dir: bool,
-    orig_dir: PathBuf,
+    /// Where its files lie now, by their paths in the torrent.
+    dir: PathBuf,
+    torrent_name: String,
+    /// Files in the torrent, those that were not chosen included.
+    file_count: usize,
+}
+
+/// Where the files `srcs` of the torrent `name` (it has `count`, and lies in `dir`) go when it is moved to `dest`: each move, and the folder the torrent then lies in. Every file
+/// keeps its place in the torrent, and a folder with the torrent's name goes along: hyperdownload looks for the files there, and
+/// downloads again what it does not find.
+fn torrent_moves(srcs: &[PathBuf], dir: &std::path::Path, name: &str, count: usize, dest: &std::path::Path) -> Option<(Vec<(PathBuf, PathBuf)>, PathBuf)> {
+    if let [whole] = srcs
+        && whole == dir
+    {
+        let to = dest.join(whole.file_name()?);
+        return Some((vec![(whole.clone(), to.clone())], to));
+    }
+    let own_folder = count > 1 && dir.file_name().is_some_and(|n| n == name);
+    let root = if own_folder { dest.join(name) } else { dest.to_path_buf() };
+    let moves = srcs.iter().map(|s| Some((s.clone(), root.join(s.strip_prefix(dir).ok()?)))).collect::<Option<Vec<_>>>()?;
+    Some((moves, root))
 }
 
 /// Moves one or more files/folders to a user-picked destination folder through the Status Center.
@@ -5460,29 +5469,20 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                 cx,
                 title,
                 move |t: Arc<rf_win::fileops::Tracker>| {
-                    let base = stop_seed.as_ref().and_then(|s| s.base_dir.as_ref());
-                    let preserve_rel = stop_seed.is_some() && srcs.len() > 1 && base.is_some();
-                    let candidates: Vec<(PathBuf, PathBuf)> = srcs
-                        .iter()
-                        .filter(|src| src.exists())
-                        .filter_map(|src| {
-                            let dest = if preserve_rel
-                                && let Some(b) = base
-                                && let Ok(rel) = src.strip_prefix(b)
-                            {
-                                dest_dir.join(rel)
-                            } else {
-                                dest_dir.join(src.file_name()?)
-                            };
-                            if is_same_or_inside(src, &dest) || dest.exists() {
-                                log::warn!("move skipped for {:?} -> {:?}: invalid or already exists", src, dest);
-                                return None;
-                            }
-                            Some((src.clone(), dest))
-                        })
-                        .collect();
+                    let srcs: Vec<PathBuf> = srcs.into_iter().filter(|src| src.exists()).collect();
+                    let plain = || srcs.iter().map(|s| Some((s.clone(), dest_dir.join(s.file_name()?)))).collect::<Option<Vec<_>>>();
+                    let (candidates, new_dir) = match &stop_seed {
+                        Some(ss) => torrent_moves(&srcs, &ss.dir, &ss.torrent_name, ss.file_count, &dest_dir),
+                        None => plain().map(|moves| (moves, dest_dir.clone())),
+                    }
+                    .unwrap_or_default();
                     if candidates.is_empty() {
                         return Ok(false);
+                    }
+                    // Looked at before anything is moved. (A torrent went on without the file whose name was taken, and then wrote over
+                    // the other file of that name.)
+                    if let Some((_, taken)) = candidates.iter().find(|(_, dest)| std::fs::symlink_metadata(dest).is_ok()) {
+                        anyhow::bail!("{}: {}", taken.display(), t!("zaten var"));
                     }
                     let cat_store = crate::hd_categories::load();
                     let total_items = candidates.len() as u32;
@@ -5543,7 +5543,7 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                                 log::warn!("{}: {e:#}", dest.display());
                             }
                         }
-                        assign(reseed.start(&ss, &ss.orig_dir));
+                        assign(reseed.start(&ss, &ss.dir));
                         return match error {
                             Some(e) => Err(e),
                             None => Ok(false),
@@ -5564,7 +5564,10 @@ fn move_paths_to_folder(srcs: Vec<PathBuf>, stop_seed: Option<StopSeedInfo>, cx:
                         finished_ms: hd_history::now_ms(),
                         category: seed_cat.clone(),
                     });
-                    let new_dir = if ss.was_root_dir && primary_dest.is_dir() && !preserve_rel { primary_dest } else { dest_dir };
+                    // (its own folder is empty now, unless something else lies in it: that is not removed)
+                    if new_dir != dest_dir {
+                        let _ = std::fs::remove_dir(&ss.dir);
+                    }
                     assign(reseed.start(&ss, &new_dir));
                     Ok(true)
                 },
