@@ -791,6 +791,15 @@ pub(crate) fn stop_and_remove_gids_mode(gids: &[String], delete_files: bool) {
     }
 }
 
+/// The file a web download made, once it has. Before that the path hyperdownload names is where it is going to be, and a file there is
+/// an older one of the user's with the same name: that went to the Recycle Bin when the download was stopped.
+fn finished_file(status: &Value) -> Option<PathBuf> {
+    let web = status.get("hdKind").and_then(Value::as_str) != Some("torrent");
+    let done = status.get("status").and_then(Value::as_str) == Some("complete");
+    let path = status.pointer("/files/0/path").and_then(Value::as_str).filter(|p| !p.is_empty() && !p.to_ascii_lowercase().ends_with(".hdpart"));
+    path.filter(|_| web && done).map(PathBuf::from)
+}
+
 /// Stops and removes direct HTTP downloads, handling the race where a download finishes while the confirm dialog is open
 /// (including when Status Center already recorded it in `hd_history` and removed the GID) by also forgetting its
 /// history entry and moving the completed file to the Recycle Bin.
@@ -810,16 +819,7 @@ pub(crate) fn stop_and_remove_http_gids_with_hints(items: &[(String, String, Str
         }
         match info {
             Some(v) => {
-                let was_complete = v.get("status").and_then(Value::as_str) == Some("complete");
-                let is_http = v.get("hdKind").and_then(Value::as_str) != Some("torrent");
-                if is_http
-                    && let Some(p) = v.pointer("/files/0/path").and_then(Value::as_str).filter(|s| !s.is_empty()).map(PathBuf::from)
-                {
-                    let is_final = !p.to_string_lossy().to_ascii_lowercase().ends_with(".hdpart");
-                    if was_complete || (is_final && p.is_file()) {
-                        completed_paths.push(p);
-                    }
-                }
+                completed_paths.extend(finished_file(&v));
             }
             None => {
                 if !url.is_empty() {
@@ -5617,6 +5617,26 @@ mod tests {
         // a torrent of one file lies in the folder itself; a longer file counts for no more than the torrent's
         assert_eq!(torrent_bytes_there("c.mkv", &[("c.mkv".to_string(), 60_000)], &dir), [60_000]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_a_download_leaves_an_older_file_of_its_name_alone() {
+        let of = |status: &str, kind: &str, path: &str| finished_file(&json!({ "status": status, "hdKind": kind, "files": [{ "path": path }] }));
+        assert_eq!(of("complete", "http", r"D:\a.zip"), Some(PathBuf::from(r"D:\a.zip")));
+        for unfinished in ["paused", "active", "waiting", "error"] {
+            assert_eq!(of(unfinished, "http", r"D:\a.zip"), None, "{unfinished}");
+        }
+        assert_eq!(of("complete", "torrent", r"D:\a.zip"), None);
+        assert_eq!(of("complete", "http", ""), None);
+    }
+
+    #[test]
+    fn a_torrent_gets_its_folder_once() {
+        let opts = |root: &str, count| torrent_dir_options(Path::new(root), "Show", count);
+        assert_eq!(opts(r"D:\TV\Show", 3), json!({ "dir": r"D:\TV" }), "hyperdownload adds the name");
+        assert_eq!(opts(r"D:\TV\Mine", 3), json!({ "dir": r"D:\TV\Mine", "hd-own-folder": "false" }));
+        assert_eq!(opts(r"D:\TV", 3), json!({ "dir": r"D:\TV", "hd-own-folder": "false" }));
+        assert_eq!(opts(r"D:\TV\Show", 1), json!({ "dir": r"D:\TV\Show" }), "one file gets no folder");
     }
 
     #[test]
