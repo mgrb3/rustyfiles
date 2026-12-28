@@ -249,7 +249,8 @@ impl FolderView {
             (0..self.entries.len() as u32).filter(|&i| self.parent_of(i).is_some_and(|d| d == dir)).map(|i| lower(&self.entry(i).name)).collect();
         let ask_disk = !rf_win::localized::is_network(&dir);
         let taken = |n: &str| !olds.contains(&lower(n)) && (listed.contains(&lower(n)) || (ask_disk && dir.join(n).exists()));
-        if let Some(numbered) = rename::number_same_names(&news, |n| style.text(n), |n| taken(n)) {
+        let is_dir = |i: usize| self.entry(m.items[i].ei).is_dir();
+        if let Some(numbered) = rename::number_same_names(&news, is_dir, |n| style.text(n), |n| taken(n)) {
             problems.clear();
             for ((old, new), n) in pairs.iter_mut().zip(numbered) {
                 *new = n;

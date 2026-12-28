@@ -330,6 +330,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Geri Dönüşüm Kutusu'nun tamamı okunamadı", "Some Recycle Bin items could not be read"),
     ("Geri yükle", "Restore"),
     ("Kutuyu boşalt", "Empty Recycle Bin"),
+    ("Geri Dönüşüm Kutusu boşaltılıyor…", "Emptying the Recycle Bin…"),
     ("Geri dönüşüm kutusu boş", "The Recycle Bin is empty"),
     ("Şu an:", "Now:"),
     ("GPU yükü", "GPU load"),
@@ -1031,6 +1032,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Boşalt", "Empty"),
     ("geri alınamayacak şekilde silinecek.", "will be deleted and can't be recovered."),
     ("An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin.", "An item named like a Windows device (such as \"nul\") cannot go to the Recycle Bin."),
+    ("Windows cannot do this with \"{name}\": a name that ends with a dot or a space, or is the name of a device, leads it to another item. Rename it first.", "Windows cannot do this with \"{name}\": a name that ends with a dot or a space, or is the name of a device, leads it to another item. Rename it first."),
     ("Geri dönüşüm kutusuna taşınsın mı?", "Move to the Recycle Bin?"),
     ("geri dönüşüm kutusuna taşınacak.", "will be moved to the Recycle Bin."),
     ("Sil", "Delete"),
@@ -1149,6 +1151,7 @@ pub const EN: &[(&str, &str)] = &[
     ("(konu yok)", "(no subject)"),
     ("Kimden", "From"),
     ("Kime", "To"),
+    ("Bilgi (Cc)", "Cc"),
     ("Tarih", "Date"),
     ("İlk 256 KB gösteriliyor", "Showing the first 256 KB"),
     ("Ofset", "Offset"),
@@ -3751,6 +3754,8 @@ pub const EN: &[(&str, &str)] = &[
     ("dosya adı yok", "no file name"),
     ("FTP listeleme: {error}", "FTP listing: {error}"),
     ("FTP yükleme: {error}", "FTP upload: {error}"),
+    ("Yükleme tamamlanamadı. Bir bağlantı atlandı ({path})", "Upload incomplete. A link was skipped ({path})"),
+    ("Yükleme tamamlanamadı. {count} bağlantı atlandı, ilki {path}", "Upload incomplete. Skipped {count} links, starting with {path}"),
     ("git config çıktısı anlaşılamadı", "couldn't understand the output of git config"),
     ("Depo ayarlarındaki bir süzgeç güvenle kapatılamıyor: {name}", "A filter in the repository settings can't be switched off safely: {name}"),
     ("git config başarısız: {error}", "git config failed: {error}"),
@@ -4726,7 +4731,6 @@ pub const EN: &[(&str, &str)] = &[
     ("Bitiş (SS:DD)", "End (HH:MM)"),
     ("Arşivleri otomatik çıkar", "Auto-extract archives"),
     ("Tamamlanan zip, 7z, rar ve tar arşivlerini otomatik olarak çıkarır", "Automatically extracts completed zip, 7z, rar, and tar archives"),
-    ("Çıkardıktan sonra arşivi Geri Dönüşüm Kutusu'na taşı", "Move archive to Recycle Bin after extract"),
     ("Yalnızca doğrudan indirmeler için geçerlidir; seed edilen torrent dosyalarına asla dokunmaz", "Applies only to direct downloads; never removes seeding torrent files"),
     ("Sormadan otomatik kaydet", "Auto-save without asking"),
     ("Devral", "Inherit"),
@@ -4739,6 +4743,7 @@ pub const EN: &[(&str, &str)] = &[
     ("Azami yükleme hızı, KB/sn (0 veya boş = sınırsız):", "Maximum upload speed in KB/s (0 or empty = unlimited):"),
     ("açık", "on"),
     ("kapalı", "off"),
+    ("Bağlanmamış", "Not mounted"),
 ];
 
 

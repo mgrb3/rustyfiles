@@ -1664,10 +1664,11 @@ impl Render for RightIsland {
                         .when(vertical, |d| d.rounded_b(r))
                 })
         } else {
-            super::host::island_box(pal, fallback, k)
+            super::host::island_box(pal, fallback, k, super::host::bar_line_side(cx))
         };
         box_el
             .children(snow)
+            .child(super::drop_hint::end_lost_drag())
             // a right click: the island's menu for what is under the pointer (`island_menu`; Shift+Right-click always opens the full
             // glass menu; the controls are told from the glass by their boxes, `empty.rs::right_controls`, which mirror the row below
             // in its order and distances: tray strip, the island's own buttons, separator, clock, bell; change one, change both)

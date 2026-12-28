@@ -11,6 +11,7 @@ use rf_ui::input::{InputEvent, InputState};
 use gpui::*;
 use rf_win::ctxmenu::MenuOutcome;
 use rf_win::fileops::{self, Transfer};
+use rf_win::wide::exact;
 #[cfg(windows)]
 use windows::Win32::Foundation::POINT;
 #[cfg(windows)]
@@ -442,12 +443,24 @@ pub struct Flattened {
 /// cancelled half way, so even that can be undone.
 fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> anyhow::Result<bool> {
     use std::sync::atomic::Ordering;
+    // Flatten used to check Cancel only in the file loop. A tree of empty folders could
+    // disappear after Cancel, and a paused operation kept moving files.
+    let stopped = || {
+        crate::status_center::wait_while_paused(&t.paused, &t.cancel);
+        t.cancel.load(Ordering::Relaxed)
+    };
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d)?.flatten() {
-            let p = e.path();
+        if stopped() {
+            return Ok(false);
+        }
+        for e in std::fs::read_dir(exact(&d))?.flatten() {
+            if stopped() {
+                return Ok(false);
+            }
+            let p = d.join(e.file_name());
             let ft = e.file_type()?;
             if ft.is_dir() && !ft.is_symlink() {
                 stack.push(p.clone());
@@ -459,7 +472,7 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
     }
     let total = files.len() as u32;
     for (i, f) in files.iter().enumerate() {
-        if t.cancel.load(Ordering::Relaxed) {
+        if stopped() {
             return Ok(false);
         }
         let name = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -471,17 +484,23 @@ fn flatten(dir: &std::path::Path, t: &fileops::Tracker, rec: &mut Flattened) -> 
         };
         let mut n = 2;
         // (a link that leads nowhere has its name all the same, and a rename would replace it)
-        while std::fs::symlink_metadata(&dest).is_ok() {
+        while std::fs::symlink_metadata(exact(&dest)).is_ok() {
             dest = dir.join(format!("{stem} ({n}){ext}"));
             n += 1;
         }
-        std::fs::rename(f, &dest)?;
+        if stopped() {
+            return Ok(false);
+        }
+        std::fs::rename(exact(f), exact(&dest))?;
         rec.moves.push((f.clone(), dest));
     }
     // deepest first: a folder is empty once its children are gone
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for d in dirs {
-        if std::fs::remove_dir(&d).is_ok() {
+        if stopped() {
+            return Ok(false);
+        }
+        if std::fs::remove_dir(exact(&d)).is_ok() {
             rec.removed.push(d);
         }
     }
@@ -496,11 +515,12 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
     let mut dirs = rec.removed.clone();
     dirs.sort_by_key(|d| d.components().count());
     for d in &dirs {
-        std::fs::create_dir_all(d)?;
+        std::fs::create_dir_all(exact(d))?;
     }
     let mut failed = 0usize;
     for (old, new) in rec.moves.iter().rev() {
-        if std::fs::symlink_metadata(old).is_ok() || std::fs::symlink_metadata(new).is_err() {
+        let (old, new) = (exact(old), exact(new));
+        if std::fs::symlink_metadata(&old).is_ok() || std::fs::symlink_metadata(&new).is_err() {
             failed += 1;
             continue;
         }
@@ -519,6 +539,7 @@ pub(crate) fn unflatten(rec: &Flattened) -> anyhow::Result<bool> {
 pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
     let mut failed = 0usize;
     for (old, new) in &rec.moves {
+        let (old, new) = (exact(old), exact(new));
         if new.exists() || !old.exists() || std::fs::rename(old, new).is_err() {
             failed += 1;
         }
@@ -526,7 +547,7 @@ pub(crate) fn reflatten(rec: &Flattened) -> anyhow::Result<bool> {
     let mut dirs = rec.removed.clone();
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for d in dirs {
-        let _ = std::fs::remove_dir(&d);
+        let _ = std::fs::remove_dir(exact(&d));
     }
     anyhow::ensure!(failed == 0, "{failed} {}", t!("dosya taşınamadı"));
     Ok(true)
@@ -1076,6 +1097,17 @@ impl FolderView {
                         crate::status_center::transfer_paste(cx, origin, kind, paths, dir, select);
                     }
                     // items cut in the Recycle Bin: the shell restores them here under their own names (`rf_win::recycle::cut`)
+                    #[cfg(target_os = "linux")]
+                    Some((paths, _)) if paths.iter().any(|p| rf_win::recycle::in_bin(p)) => {
+                        rf_win::sta::run(move |owner| {
+                            if let Err(e) = rf_win::recycle::drop_into(owner, &dir, &paths) {
+                                log::warn!("paste from the trash: {e:#}");
+                            }
+                            // (they are no longer where the clipboard says)
+                            let _ = rf_win::clipboard::clear(owner);
+                        });
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     Some((paths, _)) if paths.iter().any(|p| rf_win::recycle::in_bin(p)) => {
                         let target = rf_win::ctxmenu::ShellTarget::Background(dir.clone());
                         rf_win::sta::run(move |owner| {
@@ -1786,7 +1818,7 @@ impl FolderView {
                     let clash = cx
                         .background_spawn(async move {
                             let case_only = src.to_string_lossy().to_lowercase() == dst.to_string_lossy().to_lowercase();
-                            !case_only && std::fs::symlink_metadata(&dst).is_ok()
+                            !case_only && std::fs::symlink_metadata(exact(&dst)).is_ok()
                         })
                         .await;
                     if clash {
@@ -2344,7 +2376,7 @@ pub(crate) fn write_pasted(what: Pasted, dir: PathBuf, cx: &App) -> Task<anyhow:
         };
         let stem = pasted_stem(label, chrono::Local::now().naive_local());
         let path = fileops::unique_name(&dir, &stem, ext);
-        std::fs::OpenOptions::new().write(true).create_new(true).open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(exact(&path)).and_then(|mut f| std::io::Write::write_all(&mut f, &bytes))?;
         anyhow::Ok(path)
     })
 }
@@ -2969,6 +3001,77 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_flatten_keeps_empty_folders() {
+        let root = std::env::temp_dir().join(format!("rf-flatten-empty-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        let t = fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(true)));
+        let mut rec = Flattened::default();
+        assert!(!flatten(&root, &t, &mut rec).unwrap());
+        assert!(root.join("a/b").is_dir() && rec.removed.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_paused_flatten_waits_and_only_the_files_moved_before_cancel_need_undo() {
+        use std::sync::{atomic::Ordering, mpsc};
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("rf-flatten-pause-{}", std::process::id()));
+        tree(&root);
+        let before = listing(&root);
+        let (tx, rx) = mpsc::channel();
+        let pause = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let p = pause.clone();
+        let mut t = fileops::Tracker::new(Box::new(move |_, done, name| {
+            if name.is_some() {
+                p.store(true, Ordering::Relaxed);
+                tx.send(done).unwrap();
+            }
+        }), cancel.clone());
+        t.paused = pause.clone();
+        let dir = root.clone();
+        let work = std::thread::spawn(move || {
+            let mut rec = Flattened::default();
+            assert!(!flatten(&dir, &t, &mut rec).unwrap());
+            rec
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        assert_eq!(rx.recv_timeout(Duration::from_millis(150)), Err(mpsc::RecvTimeoutError::Timeout));
+        assert_eq!(listing(&root), before);
+        pause.store(false, Ordering::Relaxed);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        cancel.store(true, Ordering::Relaxed);
+        let rec = work.join().unwrap();
+        assert_eq!(rec.moves.len(), 1);
+        assert!(rec.removed.is_empty());
+        assert!(unflatten(&rec).unwrap());
+        assert_eq!(listing(&root), before);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Two folders whose names Windows' plain paths take for one: the files of both come up, and go back where they were.
+    #[cfg(windows)]
+    #[test]
+    fn flatten_tells_a_folder_with_a_dot_at_its_end_from_the_one_beside_it() {
+        let root = std::env::temp_dir().join(format!("rf-flatten-dot-{}", std::process::id()));
+        let verbatim = std::path::PathBuf::from(format!(r"\\?\{}", root.display()));
+        let _ = std::fs::remove_dir_all(&verbatim);
+        let files = [verbatim.join(r"Studio Inc.\dot.txt"), verbatim.join(r"Studio Inc\plain.txt")];
+        for f in &files {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, b"x").unwrap();
+        }
+        let t = fileops::Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false)));
+        let mut rec = Flattened::default();
+        assert!(flatten(&root, &t, &mut rec).unwrap());
+        assert_eq!(listing(&root).len(), 2, "both files and no folder");
+        assert!(root.join("dot.txt").is_file() && root.join("plain.txt").is_file());
+        assert!(unflatten(&rec).unwrap());
+        assert!(files.iter().all(|f| f.is_file()));
+        std::fs::remove_dir_all(&verbatim).unwrap();
+    }
+
+    #[test]
     fn flatten_undo_redo() {
         let root = std::env::temp_dir().join(format!("rf-flatten-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3015,16 +3118,20 @@ fn short_name(target: &std::path::Path, is_dir: bool) -> Option<String> {
     name.map(|n| n.to_string_lossy().into_owned())
 }
 
+/// What a shortcut's file name ends in. On Linux a shortcut is a symbolic link: it has no ending of its own, and with ".lnk" at its end
+/// other programs took it for a Windows shortcut (Discord, 2026-12-28).
+pub(crate) const SHORTCUT_END: &str = if cfg!(target_os = "linux") { "" } else { ".lnk" };
+
 /// Makes a shortcut (.lnk) in `dir` to each of `paths`, never over an existing file ("x.lnk", "x (2).lnk", …), and records them for
 /// Ctrl+Z. Blocks (the shell, the disk): worker thread only.
 pub(crate) fn make_shortcuts(paths: &[std::path::PathBuf], dir: &std::path::Path) {
     let mut made = Vec::new();
     for p in paths {
         let stem = short_shortcut_name(p).or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| t!("Kısayol").into());
-        let mut link = dir.join(format!("{stem}.lnk"));
+        let mut link = dir.join(format!("{stem}{SHORTCUT_END}"));
         let mut n = 2;
         while link.exists() {
-            link = dir.join(format!("{stem} ({n}).lnk"));
+            link = dir.join(format!("{stem} ({n}){SHORTCUT_END}"));
             n += 1;
         }
         match rf_win::shortcut::create(&link, p) {

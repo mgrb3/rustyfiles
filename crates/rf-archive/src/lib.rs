@@ -84,6 +84,8 @@ mod zipwrite;
 
 pub use edit::{EditStats, Member, MemberChanged, add, add_clashes, add_with, create_dir, delete, is_editable, member, put_back, rename};
 pub use names::set_name_guess;
+#[cfg(not(windows))]
+pub use names::set_east_asian_names;
 pub use volume::volume_set;
 pub use winrar::{compress_rar, rar_exe};
 pub use collision::{CaseConflict, CollisionChoice, ConflictEntry, plan as plan_case_conflicts};
@@ -147,6 +149,8 @@ pub struct Options {
     /// it); empty = everything. Zip, 7z and RAR skip the other members without decoding them
     /// where the format allows; other formats read past them.
     pub only: Vec<String>,
+    /// Match the spelling from the archive's own listing. Typed paths stay case-insensitive by default.
+    pub only_case_sensitive: bool,
     /// Extraction only: the most bytes written in all. A member whose stream turns out bigger than its header said stops the
     /// extraction with an error, whatever the header claimed (a private security report: a small crafted archive selected for the
     /// preview could fill the temp folder). `None`: no limit (an extraction the user asked for, with its progress and its Cancel).
@@ -211,11 +215,12 @@ const LIST_TAR_MAX: usize = 2_000_000;
 
 /// The `Options::only` matcher, with the answers of `Options::taken`.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Only(Vec<String>, HashMap<PathBuf, Taken>);
+pub(crate) struct Only(Vec<String>, HashMap<PathBuf, Taken>, bool);
 
 impl Only {
     pub(crate) fn new(opts: &Options) -> Only {
-        Only(opts.only.iter().map(|s| only_norm(s)).filter(|s| !s.is_empty()).collect(), opts.taken.clone())
+        let selected = opts.only.iter().map(|s| only_norm(s, opts.only_case_sensitive)).filter(|s| !s.is_empty()).collect();
+        Only(selected, opts.taken.clone(), opts.only_case_sensitive)
     }
 
     /// Where the file `rel` is written when `at` is its place, and whether it replaces the one there.
@@ -226,12 +231,12 @@ impl Only {
 
     /// Whether `rel` itself is a selected item, not something in a selected folder.
     pub(crate) fn picked(&self, rel: &Path) -> bool {
-        self.0.contains(&only_norm(&rel.to_string_lossy()))
+        self.0.contains(&only_norm(&rel.to_string_lossy(), self.2))
     }
 
     /// How many folders of `rel` are above the selected item that brings it (0 when everything is extracted).
     pub(crate) fn above(&self, rel: &Path) -> usize {
-        let p = only_norm(&rel.to_string_lossy());
+        let p = only_norm(&rel.to_string_lossy(), self.2);
         self.0.iter().filter(|s| brings(s, &p)).map(|s| s.matches('/').count()).max().unwrap_or(0)
     }
 
@@ -242,7 +247,7 @@ impl Only {
         if self.0.is_empty() {
             return true;
         }
-        let p = only_norm(&rel.to_string_lossy());
+        let p = only_norm(&rel.to_string_lossy(), self.2);
         self.0.iter().any(|s| brings(s, &p))
     }
 }
@@ -252,8 +257,10 @@ fn brings(s: &str, p: &str) -> bool {
     p == s || (p.len() > s.len() && p.starts_with(s) && p.as_bytes()[s.len()] == b'/')
 }
 
-fn only_norm(s: &str) -> String {
-    s.replace('\\', "/").trim_matches('/').to_lowercase()
+fn only_norm(s: &str, case_sensitive: bool) -> String {
+    let path = s.replace('\\', "/");
+    let path = path.trim_matches('/');
+    if case_sensitive { path.to_owned() } else { path.to_lowercase() }
 }
 
 impl Options {
@@ -1330,7 +1337,40 @@ pub fn extract_with(
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ExtractStats> {
-    extract_with_plan(archive, dest_dir, opts, &collision::CollisionFilter::default(), progress, cancelled)
+    // Nobody is asked here: both sides stay, and a file that meets a folder of its name takes a number. Without the plan it was up
+    // to the order (and to which thread was first): the file took the name, and the folder ended it all with "File exists".
+    let filter = members_that_meet(archive, dest_dir, opts)
+        .filter(|m| !m.conflicts.is_empty())
+        .map(|m| collision::CollisionFilter::for_choice(&m.conflicts, CollisionChoice::KeepBoth, m.case_insensitive))
+        .unwrap_or_default();
+    extract_with_plan(archive, dest_dir, opts, &filter, progress, cancelled)
+}
+
+/// The members of an archive whose names are one and the same on the destination (issue 5103).
+struct Meeting {
+    /// The listing they were found in, with each member's place in the archive.
+    stored: Vec<(usize, ArchiveEntry)>,
+    conflicts: Vec<CaseConflict>,
+    /// The destination's rule the conflicts were found with; the filter needs the same.
+    case_insensitive: bool,
+}
+
+/// `None` where the archive cannot be listed without decoding it (tar and single-file streams stay single-pass), or not at all:
+/// the extraction then says why.
+fn members_that_meet(archive: &Path, into: &Path, opts: &Options) -> Option<Meeting> {
+    let kind = kind_of(archive)?;
+    if is_tar(kind) || matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2) {
+        return None;
+    }
+    let stored = list_stored(archive, opts).ok()?;
+    let only = Only::new(opts);
+    let related: Vec<(usize, &ArchiveEntry)> = stored
+        .iter()
+        .filter_map(|(order, e)| (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e)))
+        .collect();
+    let case_insensitive = folds_case(into);
+    let conflicts = collision::plan_ordered(&related, case_insensitive);
+    Some(Meeting { stored, conflicts, case_insensitive })
 }
 
 /// [`extract_with`] leaving out the members the caller's collision choice dropped (issue 5103).
@@ -1422,7 +1462,7 @@ fn extract_asking_inner(
     place: Place,
     opts: &Options,
     ask: Ask,
-    mut resolve: Option<&mut dyn FnMut(&[CaseConflict]) -> Option<CollisionChoice>>,
+    resolve: Option<&mut dyn FnMut(&[CaseConflict]) -> Option<CollisionChoice>>,
     progress: &mut dyn FnMut(Progress),
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(ExtractStats, PathBuf)> {
@@ -1431,26 +1471,13 @@ fn extract_asking_inner(
     // reused for the existing-file question below; tar and single-file streams stay single-pass.
     let mut listed: Option<Vec<ArchiveEntry>> = None;
     let mut filter = collision::CollisionFilter::default();
-    if let Some(resolve) = resolve.as_deref_mut()
-        && !is_tar(kind)
-        && !matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2)
-        && let Ok(stored) = list_stored(archive, opts)
-    {
-        let only = Only::new(opts);
-        let related: Vec<(usize, &ArchiveEntry)> = stored
-            .iter()
-            .filter_map(|(order, e)| {
-                (!e.is_link && sanitize(&e.path).ok().flatten().is_some_and(|rel| only.wants(&rel))).then_some((*order, e))
-            })
-            .collect();
-        // The filter needs the same destination case rule `plan_ordered` used for its keys.
-        let case_insensitive = cfg!(windows);
-        let conflicts = collision::plan_ordered(&related, case_insensitive);
-        if !conflicts.is_empty() {
-            let choice = resolve(&conflicts).ok_or(Cancelled)?;
-            filter = collision::CollisionFilter::for_choice(&conflicts, choice, case_insensitive);
+    if let Some(m) = members_that_meet(archive, into, opts) {
+        if !m.conflicts.is_empty() {
+            // (without anyone to ask, both stay, as in `extract_with`)
+            let choice = resolve.map_or(Some(CollisionChoice::KeepBoth), |ask| ask(&m.conflicts)).ok_or(Cancelled)?;
+            filter = collision::CollisionFilter::for_choice(&m.conflicts, choice, m.case_insensitive);
         }
-        listed = Some(without_dot_root(stored.into_iter().map(|(_, e)| e).collect()));
+        listed = Some(without_dot_root(m.stored.into_iter().map(|(_, e)| e).collect()));
     }
     let own = own_dir(archive, into);
     let one_file = matches!(kind, Kind::Gz | Kind::Xz | Kind::Zst | Kind::Bz2);
@@ -1486,6 +1513,29 @@ fn extract_asking_inner(
         return Ok((extract_with_plan(archive, &dest, opts, &filter, progress, cancelled)?, dest));
     }
     Ok((extract_with_plan(archive, &dest, &Options { taken, ..opts.clone() }, &filter, progress, cancelled)?, result))
+}
+
+/// Whether the disk `dest` is on takes names that differ only in case for one. Windows does. A Mac's disk does too unless it
+/// was formatted case-sensitive, so it is asked: taken for case-sensitive, a file met the folder of that name and the
+/// extraction ended with "File exists". `dest` may not be there yet: its nearest folder that is answers.
+fn folds_case(dest: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn pathconf(path: *const std::ffi::c_char, name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        /// `_PC_CASE_SENSITIVE` of macOS' unistd.h: 1 case-sensitive, 0 not, -1 no answer.
+        const CASE_SENSITIVE: std::ffi::c_int = 11;
+        let here = dest.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
+        // SAFETY: a NUL-terminated path that lives through the call; pathconf only reads it.
+        std::ffi::CString::new(here.as_os_str().as_bytes()).map_or(true, |p| unsafe { pathconf(p.as_ptr(), CASE_SENSITIVE) } != 1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = dest;
+        cfg!(windows)
+    }
 }
 
 /// A real folder, not a link to one.
@@ -1524,7 +1574,7 @@ fn clashes(dest: &Path, entries: &[ArchiveEntry], only: &Only) -> Vec<(PathBuf, 
         .iter()
         .filter_map(|e| {
             let rel = sanitize(&e.path).ok().flatten()?;
-            let key = only_norm(&rel.to_string_lossy());
+            let key = only_norm(&rel.to_string_lossy(), false);
             Some((e, rel, key))
         })
         .collect();
@@ -2359,8 +2409,10 @@ pub fn compress_with(
                 Part::One(file, _) => {
                     drop(file);
                     let archive_bytes = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                    fs::rename(&part_path, &final_path).with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()))?;
-                    (final_path.clone(), archive_bytes)
+                    // The name chosen before packing may have been taken while the archive was being written.
+                    let path = rename_free(&part_path, dest_archive, true)
+                        .with_context(|| crate::tr::tr("Arşiv kaydedilemedi: {path}").replace("{path}", &final_path.display().to_string()))?;
+                    (path, archive_bytes)
                 }
                 Part::Split(parts) => {
                     let archive_bytes = parts.len();
@@ -3328,6 +3380,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(root.parent().unwrap());
         let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn a_name_taken_while_packing_is_left_alone() {
+        let dir = tmp("late-name");
+        let file = dir.join("a.txt");
+        fs::write(&file, vec![7; 256 * 1024]).unwrap();
+        let zip = dir.join("a.zip");
+        fs::write(&zip, b"first").unwrap();
+        let second = dir.join("a (2).zip");
+        let claim = |path: &Path| {
+            if !path.exists() {
+                fs::write(path, b"taken").unwrap();
+            }
+        };
+        let made = compress(&[file], &zip, Format::Zip, 0, &mut |_| claim(&second), &|| false).unwrap();
+        assert_eq!(fs::read(&zip).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"taken");
+        assert_eq!(made.path, dir.join("a (3).zip"));
+
+        let tar = dir.join("a (3).tar");
+        let converted = convert(&made.path, Format::Tar, 0, &mut |_| claim(&tar), &|| false).unwrap();
+        assert_eq!(fs::read(&tar).unwrap(), b"taken");
+        assert_eq!(converted, dir.join("a (3) (2).tar"));
+        assert_eq!(list(&converted).unwrap()[0].path, "a.txt");
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

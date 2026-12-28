@@ -2887,7 +2887,7 @@ fn route_ipc_with_startup_folder(msg: String, ours: bool, startup_dir: Option<Pa
             continue;
         }
         let on_current = handle
-            .update(cx, |_, window, _| rf_win::switcher::source::is_on_current_virtual_desktop(crate::look::window::hwnd_of(window)))
+            .update(cx, |_, window, _| rf_win::switcher::source::launch_may_use(crate::look::window::hwnd_of(window)))
             .unwrap_or(false);
         if !on_current {
             continue;
@@ -3590,6 +3590,8 @@ impl Workspace {
             }
             // (a drag picture left on the screen after a drag goes when rustyfiles comes to the front: issue 80)
             if window.is_window_active() {
+                // (a Ctrl let go in another program must not go on here: issue 6684)
+                rf_win::keys::let_go_of_stale_modifiers();
                 this.panes_shown_again(cx);
                 rf_win::dnd::sweep_drag_images();
                 if this.picker.is_none() {
@@ -7071,7 +7073,9 @@ impl Workspace {
             return None;
         }
         let clear_sel = self.search_hist_sel == Some(history.len());
-        let mut list = rf_ui::tokens::raised(v_flex()).absolute().top(px(38.)).left_0().right_0().py_1().bg(p.card_bg).border_color(p.border);
+        let mut list = rf_ui::tokens::raised(v_flex()).absolute().top(px(38.)).left_0().right_0().py_1().bg(p.card_bg).border_color(p.border)
+            // (a press on a row is not one on the pane under the list, which would come to the front and be searched instead)
+            .occlude();
         let row = |id: ElementId| h_flex().id(id).mx_1().px_2().h(px(28.)).gap_2().items_center().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).cursor_pointer();
         for (i, q) in history.into_iter().enumerate() {
             let query = q.clone();
@@ -7120,6 +7124,8 @@ impl Workspace {
             .top(px(38.))
             .left_0()
             .right_0()
+            // (a press on a row is not one on the pane under the list, which would come to the front and open the folder there)
+            .occlude()
             .py_1()
             .rounded(theme::RADIUS)
             .bg(p.card_bg)
@@ -8322,7 +8328,7 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = cx.update(|cx| {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }));
         cx.notify();
@@ -8385,7 +8391,7 @@ impl Workspace {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = cx.update(|cx| {
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }));
         cx.notify();
@@ -8505,24 +8511,27 @@ impl Workspace {
                             let last = rf_win::recycle::latest_item();
                             match last {
                                 Ok(Some(it)) => match rf_win::recycle::restore(std::slice::from_ref(&it)) {
-                                    Ok(_) => true,
+                                    Ok(_) => Some(crate::places::back_from_bin(std::slice::from_ref(&it))),
                                     Err(e) => {
                                         log::warn!("recycle bin: restore the last item: {e:#}");
-                                        false
+                                        None
                                     }
                                 },
-                                Ok(None) => false,
+                                Ok(None) => None,
                                 Err(e) => {
                                     log::warn!("recycle bin: list: {e:#}");
-                                    false
+                                    None
                                 }
                             }
                         })
                         .await;
                     // an open Recycle Bin no longer lists what came back (discussion 1257: the restored item stayed in the view, as
                     // the Status Center's restore already reloads it)
-                    if restored {
-                        let _ = cx.update(|cx| reload_bins(cx));
+                    if let Some(folders) = restored {
+                        let _ = cx.update(|cx| {
+                            crate::places::pins_return(cx, &folders);
+                            reload_bins(cx);
+                        });
                     }
                 })
                 .detach();
@@ -8978,7 +8987,7 @@ impl Workspace {
                     }
                     let to = path.with_file_name(&name);
                     let case_only = name.to_lowercase() == old.to_lowercase();
-                    if !case_only && std::fs::symlink_metadata(&to).is_ok() {
+                    if !case_only && std::fs::symlink_metadata(rf_win::wide::exact(&to)).is_ok() {
                         return Err(t!("Bu adda bir öğe zaten var. Başka bir ad deneyin.").to_string());
                     }
                     let (from, me) = (path.clone(), me.clone());
@@ -9129,10 +9138,13 @@ impl Workspace {
                 let mut list = ws.current_pins(cx);
                 let mut names = cx.global::<crate::settings::Settings>().pinned_names.clone();
                 let dirs: Vec<PathBuf> = dirs.into_iter().map(|d| network_pin::adopt(&mut list, &mut names, d)).collect();
-                let Some(new) = pins_with_inserted(&list, &dirs, &at, after) else { return };
+                let s = cx.global::<crate::settings::Settings>();
+                let bin = s.sidebar_recycle_place == crate::settings::SidebarRecyclePlace::Pinned && !s.sidebar_hidden.iter().any(|k| k == "recycle");
+                let Some((new, position)) = pins_with_inserted(&list, bin, s.recycle_pin_position, &dirs, &at, after) else { return };
                 crate::settings::update(cx, |s| {
                     s.pinned = Some(new);
                     s.pinned_names = names;
+                    if bin { s.recycle_pin_position = position; }
                 });
                 ws.places.update(cx, |p, cx| p.refresh(cx));
             });
@@ -9143,9 +9155,15 @@ impl Workspace {
     fn set_pinned(&mut self, path: PathBuf, pin: bool, cx: &mut Context<Self>) {
         let mut list = self.current_pins(cx);
         if !pin {
-            list.retain(|p| !network_pin::same(p, &path));
+            let position = cx.global::<crate::settings::Settings>().recycle_pin_position;
+            let without = |rows: &[PathBuf]| Some(rows.iter().filter(|p| !network_pin::same(p, &path)).cloned().collect());
+            let Some((rest, bin_place)) = crate::places::pins_around_bin(&list, position, without) else { return };
+            list = rest;
             // (this pin's only: a pinned folder inside it stays, with its name)
-            crate::settings::update(cx, |s| s.pinned_names.retain(|(p, _)| !network_pin::same(p, &path)));
+            crate::settings::update(cx, |s| {
+                s.pinned_names.retain(|(p, _)| !network_pin::same(p, &path));
+                s.recycle_pin_position = bin_place;
+            });
         } else {
             crate::settings::update(cx, |s| {
                 let path = network_pin::adopt(&mut list, &mut s.pinned_names, path);
@@ -9728,6 +9746,9 @@ impl Workspace {
         // only while the folder is shown in groups (issue 181)
         let (has_groups, all_folded) = (tab.has_groups(), tab.all_groups_folded());
 
+        // (a tooltip whose half second ended just as the button came up was shown all the same, and stayed over the dialog the click
+        // opened, Delete's question for one. A button drawn without a tooltip drops the one it has, shown or still waiting)
+        let dialog_open = self.dialog_keyboard.open;
         let cmd = |id: &'static str, icon: L, tip: &'static str, enabled: bool, look: crate::toolbar_layout::Look, cx: &mut Context<Self>, run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             // (the built-in keys, from the Turkish text: a translation can name them its own way)
             let keys = tip.split_once("  (").and_then(|(_, rest)| rest.split_once(')')).map_or("", |(keys, _)| keys);
@@ -9745,7 +9766,7 @@ impl Workspace {
                 .items_center()
                 .rounded(theme::RADIUS_SM)
                 .text_color(if enabled { p.text } else { p.text_tertiary })
-                .tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::text(crate::keymap_editor::current_tip(&crate::i18n::t_tip(tip), keys, cx), cx), cx))
+                .when(!dialog_open, |d| d.tooltip(move |_, cx| crate::preview::clear_of_preview(rf_ui::tooltip::text(crate::keymap_editor::current_tip(&crate::i18n::t_tip(tip), keys, cx), cx), cx)))
                 .when(enabled, |d| {
                     d.hover(|s| s.bg(p.hover))
                         .active(|s| s.bg(p.pressed))
@@ -11704,7 +11725,7 @@ impl Workspace {
             let row = self.sidebar_item(
                 ("sb-drive", i).into(),
                 places::drive_icon(&d),
-                p.text_secondary,
+                if d.no_media { p.text_tertiary } else { p.text_secondary },
                 crate::places::drive_name(&d),
                 loc,
                 active,
@@ -12536,22 +12557,42 @@ fn pin_insert_zone(top: f32, bottom: f32, y: f32) -> Option<bool> {
     }
 }
 
-/// `pins` with `dirs` pinned before or after `at`; a folder pinned already moves there, in the order dropped. `None` when nothing
-/// changes (no folders, `at` is not pinned or is one of the dropped folders, or they are there already).
-fn pins_with_inserted(pins: &[PathBuf], dirs: &[PathBuf], at: &Path, after: bool) -> Option<Vec<PathBuf>> {
+/// `pins` with `dirs` pinned before or after `at`; a folder pinned already moves there, in the order dropped. With the Recycle Bin
+/// among them (`bin`, at `position`, as in [`reordered_sidebar_pins`]) its place comes back too: it is a number, and a folder pinned
+/// above the bin would otherwise leave it one row too high. `None` when nothing changes (no folders, `at` is not pinned or is one of
+/// the dropped folders, or they are there already).
+fn pins_with_inserted(
+    pins: &[PathBuf], bin: bool, position: Option<usize>, dirs: &[PathBuf], at: &Path, after: bool,
+) -> Option<(Vec<PathBuf>, Option<usize>)> {
     if dirs.is_empty() || dirs.iter().any(|d| d == at) {
         return None;
     }
-    let mut out: Vec<PathBuf> = pins.iter().filter(|p| !dirs.contains(p)).cloned().collect();
-    let ix = out.iter().position(|p| p == at)? + usize::from(after);
+    let rows = pin_rows(pins, bin, position);
+    let mut out: Vec<Option<PathBuf>> = rows.iter().filter(|r| !r.as_ref().is_some_and(|p| dirs.contains(p))).cloned().collect();
+    let ix = out.iter().position(|p| p.as_deref() == Some(at))? + usize::from(after);
     let mut seen = Vec::new();
     for d in dirs {
-        if !seen.contains(d) {
-            seen.push(d.clone());
+        if !seen.contains(&Some(d.clone())) {
+            seen.push(Some(d.clone()));
         }
     }
     out.splice(ix..ix, seen);
-    (out != pins).then_some(out)
+    (out != rows).then(|| pins_of_rows(out))
+}
+
+/// The pinned rows of the sidebar: the pins, with the Recycle Bin (`None`) at its place among them.
+fn pin_rows(pins: &[PathBuf], bin: bool, position: Option<usize>) -> Vec<Option<PathBuf>> {
+    let mut rows: Vec<Option<PathBuf>> = pins.iter().cloned().map(Some).collect();
+    if bin {
+        rows.insert(position.unwrap_or(rows.len()).min(rows.len()), None);
+    }
+    rows
+}
+
+/// [`pin_rows`] back again (no place for the bin: it is the last row).
+fn pins_of_rows(rows: Vec<Option<PathBuf>>) -> (Vec<PathBuf>, Option<usize>) {
+    let position = rows.iter().position(Option::is_none).filter(|i| *i + 1 < rows.len());
+    (rows.into_iter().flatten().collect(), position)
 }
 
 /// Where a command bar button's menu opens: under the bar (the bar's bottom edge) and at the button's left edge, whichever part of the
@@ -12733,16 +12774,21 @@ mod pin_insert_tests {
         assert_eq!(pin_insert_zone(100., 132., 131.9), Some(true));
     }
 
+    /// Without the bin among the pins.
+    fn pinned(pins: &[PathBuf], dirs: &[PathBuf], at: &std::path::Path, after: bool) -> Option<Vec<PathBuf>> {
+        pins_with_inserted(pins, false, None, dirs, at, after).map(|(pins, _)| pins)
+    }
+
     #[test]
     fn folders_are_pinned_where_they_are_dropped() {
         let pins = [p(r"C:\a"), p(r"C:\b"), p(r"C:\c")];
-        assert_eq!(pins_with_inserted(&pins, &[p(r"D:\x")], &p(r"C:\b"), false), Some(vec![p(r"C:\a"), p(r"D:\x"), p(r"C:\b"), p(r"C:\c")]));
-        assert_eq!(pins_with_inserted(&pins, &[p(r"D:\x")], &p(r"C:\b"), true), Some(vec![p(r"C:\a"), p(r"C:\b"), p(r"D:\x"), p(r"C:\c")]));
-        assert_eq!(pins_with_inserted(&pins, &[p(r"D:\x")], &p(r"C:\a"), false), Some(vec![p(r"D:\x"), p(r"C:\a"), p(r"C:\b"), p(r"C:\c")]));
-        assert_eq!(pins_with_inserted(&pins, &[p(r"D:\x")], &p(r"C:\c"), true), Some(vec![p(r"C:\a"), p(r"C:\b"), p(r"C:\c"), p(r"D:\x")]));
+        assert_eq!(pinned(&pins, &[p(r"D:\x")], &p(r"C:\b"), false), Some(vec![p(r"C:\a"), p(r"D:\x"), p(r"C:\b"), p(r"C:\c")]));
+        assert_eq!(pinned(&pins, &[p(r"D:\x")], &p(r"C:\b"), true), Some(vec![p(r"C:\a"), p(r"C:\b"), p(r"D:\x"), p(r"C:\c")]));
+        assert_eq!(pinned(&pins, &[p(r"D:\x")], &p(r"C:\a"), false), Some(vec![p(r"D:\x"), p(r"C:\a"), p(r"C:\b"), p(r"C:\c")]));
+        assert_eq!(pinned(&pins, &[p(r"D:\x")], &p(r"C:\c"), true), Some(vec![p(r"C:\a"), p(r"C:\b"), p(r"C:\c"), p(r"D:\x")]));
         // two at once keep their order
         assert_eq!(
-            pins_with_inserted(&pins, &[p(r"D:\x"), p(r"D:\y")], &p(r"C:\a"), true),
+            pinned(&pins, &[p(r"D:\x"), p(r"D:\y")], &p(r"C:\a"), true),
             Some(vec![p(r"C:\a"), p(r"D:\x"), p(r"D:\y"), p(r"C:\b"), p(r"C:\c")])
         );
     }
@@ -12750,11 +12796,27 @@ mod pin_insert_tests {
     #[test]
     fn a_pinned_folder_moves_and_nothing_else_changes() {
         let pins = [p(r"C:\a"), p(r"C:\b"), p(r"C:\c")];
-        assert_eq!(pins_with_inserted(&pins, &[p(r"C:\c")], &p(r"C:\a"), false), Some(vec![p(r"C:\c"), p(r"C:\a"), p(r"C:\b")]));
-        assert_eq!(pins_with_inserted(&pins, &[p(r"C:\b")], &p(r"C:\a"), true), None, "already there");
-        assert_eq!(pins_with_inserted(&pins, &[p(r"C:\b")], &p(r"C:\b"), true), None, "onto itself");
-        assert_eq!(pins_with_inserted(&pins, &[], &p(r"C:\a"), true), None, "no folders");
-        assert_eq!(pins_with_inserted(&pins, &[p(r"D:\x")], &p(r"D:\gone"), true), None, "not pinned");
+        assert_eq!(pinned(&pins, &[p(r"C:\c")], &p(r"C:\a"), false), Some(vec![p(r"C:\c"), p(r"C:\a"), p(r"C:\b")]));
+        assert_eq!(pinned(&pins, &[p(r"C:\b")], &p(r"C:\a"), true), None, "already there");
+        assert_eq!(pinned(&pins, &[p(r"C:\b")], &p(r"C:\b"), true), None, "onto itself");
+        assert_eq!(pinned(&pins, &[], &p(r"C:\a"), true), None, "no folders");
+        assert_eq!(pinned(&pins, &[p(r"D:\x")], &p(r"D:\gone"), true), None, "not pinned");
+    }
+
+    #[test]
+    fn the_bin_stays_between_the_same_folders() {
+        let pins = [p(r"C:\a"), p(r"C:\b"), p(r"C:\c")];
+        let x = [p(r"D:\x")];
+        // a, b, bin, c
+        let above = pins_with_inserted(&pins, true, Some(2), &x, &p(r"C:\a"), true).unwrap();
+        assert_eq!(above, (vec![p(r"C:\a"), p(r"D:\x"), p(r"C:\b"), p(r"C:\c")], Some(3)));
+        let below = pins_with_inserted(&pins, true, Some(2), &x, &p(r"C:\c"), false).unwrap();
+        assert_eq!(below, (vec![p(r"C:\a"), p(r"C:\b"), p(r"D:\x"), p(r"C:\c")], Some(2)));
+        // a pin from above the bin goes below it
+        let moved = pins_with_inserted(&pins, true, Some(2), &[p(r"C:\a")], &p(r"C:\c"), true).unwrap();
+        assert_eq!(moved, (vec![p(r"C:\b"), p(r"C:\c"), p(r"C:\a")], Some(1)));
+        // the bin under all the pins stays there
+        assert_eq!(pins_with_inserted(&pins, true, None, &x, &p(r"C:\c"), true).unwrap().1, None);
     }
 
     #[test]
@@ -12846,17 +12908,13 @@ fn recycle_drop_items(paths: &[PathBuf]) -> Vec<PathBuf> {
 fn reordered_sidebar_pins(
     pins: &[PathBuf], bin: bool, position: Option<usize>, from: Option<&Path>, to: Option<&Path>,
 ) -> Option<(Vec<PathBuf>, Option<usize>)> {
-    let mut rows: Vec<Option<PathBuf>> = pins.iter().cloned().map(Some).collect();
-    if bin {
-        rows.insert(position.unwrap_or(rows.len()).min(rows.len()), None);
-    }
+    let mut rows = pin_rows(pins, bin, position);
     let from = rows.iter().position(|p| p.as_deref() == from)?;
     let to = rows.iter().position(|p| p.as_deref() == to)?;
     if from == to { return None; }
     let row = rows.remove(from);
     rows.insert(to, row);
-    let position = rows.iter().position(Option::is_none).filter(|i| *i + 1 < rows.len());
-    Some((rows.into_iter().flatten().collect(), position))
+    Some(pins_of_rows(rows))
 }
 
 #[cfg(test)]
@@ -15071,7 +15129,7 @@ impl Render for Workspace {
                     s.session_active = active;
                 });
                 let snapshot = cx.global::<crate::settings::Settings>().clone();
-                std::thread::spawn(move || snapshot.save());
+                snapshot.save_in_background(|_| {});
             });
         }
         let tab_state = self.tabs[self.active].clone();
@@ -17124,8 +17182,11 @@ impl DriveSpace {
         Self { bars: s.sidebar_drive_bars, numbers: s.sidebar_drive_space, free: s.sidebar_drive_free }
     }
 
-    /// Whether this drive has the bar and whether it has the line of text (the numbers, or the word on a cloud drive's quota).
+    /// Whether this drive has the bar and whether it has the line of text (the numbers, "Not mounted", or the word on a cloud drive's quota).
     fn shown(self, d: &rf_win::drives::Drive) -> (bool, bool) {
+        if d.no_media {
+            return (false, true);
+        }
         if crate::places::is_google_drive_mount(d) {
             return (false, self.numbers);
         }
@@ -17137,7 +17198,20 @@ impl DriveSpace {
         let (bar, text) = self.shown(d);
         let frac = d.used_fraction();
         let cloud = crate::places::is_google_drive_mount(d);
-        let words = || if cloud { t!("Bulut kotası için Google One’a bakın").to_string() } else { drive_space_text(d.total, d.free, self.free) };
+        let words = || {
+            if d.no_media {
+                let status = if cfg!(target_os = "linux") { t!("Bağlanmamış") } else { t!("Sürücüde medya yok") };
+                if self.numbers && d.total > 0 {
+                    format!("{} · {}", rf_core::format::size(d.total), status)
+                } else {
+                    status.to_string()
+                }
+            } else if cloud {
+                t!("Bulut kotası için Google One’a bakın").to_string()
+            } else {
+                drive_space_text(d.total, d.free, self.free)
+            }
+        };
         (bar || text).then(|| {
             v_flex()
                 .w_full()
@@ -17165,6 +17239,33 @@ fn drive_space_text(total: u64, free: u64, free_of_total: bool) -> String {
         return format!("{} {} / {}", rf_core::format::size(free), t!("boş"), rf_core::format::size(total));
     }
     format!("{} / {}", rf_core::format::size(total.saturating_sub(free)), rf_core::format::size(total))
+}
+
+#[cfg(test)]
+mod drive_space_tests {
+    use super::DriveSpace;
+    use std::path::PathBuf;
+
+    #[test]
+    fn unmounted_drive_hides_usage_bar_and_shows_status_line() {
+        let space = DriveSpace { bars: true, numbers: false, free: false };
+        let unmounted = rf_win::drives::Drive {
+            root: PathBuf::from("/run/media/user/Data"),
+            letter: 'D',
+            label: "Data".into(),
+            kind: rf_win::drives::DriveKind::Fixed,
+            total: 500_000_000_000,
+            free: 0,
+            fs: "ntfs".into(),
+            external: false,
+            no_media: true,
+        };
+        assert_eq!(space.shown(&unmounted), (false, true));
+        let mut mounted = unmounted;
+        mounted.no_media = false;
+        mounted.free = 200_000_000_000;
+        assert_eq!(space.shown(&mounted), (true, false));
+    }
 }
 
 /// The cloud and WSL places that are not hidden one by one (`Settings::hidden_places`, paths compared without regard to case).

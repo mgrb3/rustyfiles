@@ -1315,7 +1315,7 @@ mod elevated_handoff_tests {
 
 /// The file a command line asks to be shown selected: Explorer's `/select,<file>` (or `-select,`, and `/select, <file>` with the path as
 /// the next argument), or `--select <file>` / `--select=<file>` (issue 848). Quotes and spaces around the path are dropped.
-/// Decodes a `file://` URI (as passed by desktop `%U` launchers, `xdg-open`, and browsers on Linux)
+/// Decodes a `file://` URI (as passed by desktop launchers and browsers)
 /// into a local filesystem path; non-`file://` arguments are returned unchanged.
 fn decode_file_uri_arg(s: &str) -> String {
     let Some(rest) = s.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &s[7..]) else {
@@ -1341,6 +1341,11 @@ fn decode_file_uri_arg(s: &str) -> String {
         }
         out.push(bytes[i]);
         i += 1;
+    }
+    // In file:///C:/... the slash before the drive belongs to the URI. Keeping it makes the path relative on Windows.
+    #[cfg(windows)]
+    if matches!(out.as_slice(), [b'/', drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        out.remove(0);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1394,6 +1399,20 @@ mod select_arg_tests {
         super::select_arg(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn local_file_uris_name_an_absolute_windows_path() {
+        use std::path::Path;
+        let selected = sel(&["--select", "file:///C:/My%20Files/a.txt"]).unwrap();
+        assert!(Path::new(&selected).is_absolute(), "{selected}");
+        assert_eq!(Path::new(&selected), Path::new(r"C:\My Files\a.txt"));
+        assert_eq!(sel(&["--select=FILE://localhost/C%3A/My%20Files/a.txt"]), Some(selected));
+        assert_eq!(super::decode_file_uri_arg("file:///d:/"), "d:/");
+        assert_eq!(super::decode_file_uri_arg("file:///data/a%20b"), "/data/a b");
+        assert_eq!(super::decode_file_uri_arg("file://server/share"), "file://server/share");
+        assert_eq!(super::decode_file_uri_arg("file:///C:relative"), "/C:relative");
+    }
+
     #[test]
     fn explorers_select_and_the_dashed_form_name_the_same_file() {
         let want = Some(r"C:\work\a b.txt".to_string());
@@ -1417,6 +1436,11 @@ pub(crate) fn is_dir_bounded(p: PathBuf, limit: std::time::Duration) -> Option<b
         let _ = tx.send(p.is_dir());
     });
     rx.recv_timeout(limit).ok()
+}
+
+/// A launcher can pass a file URI for every folder (issue 125). Decode the later ones just like the first, before checking the disk.
+fn folder_launch_arg(arg: &str) -> String {
+    full_launch_path(&decode_file_uri_arg(arg.trim().trim_matches('"')))
 }
 
 /// Paths checked for being folders side by side, against one deadline: shares that do not answer cost the limit once, not each.
@@ -1460,6 +1484,13 @@ impl FolderChecks {
 mod folder_checks_tests {
     use super::FolderChecks;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn extra_folder_arguments_decode_file_uris_once_and_keep_plain_paths() {
+        let paths = [r#""file:///tmp/Second%20folder""#, "/tmp/literal%20name", "file://localhost/tmp/Third%2520folder"];
+        let paths = paths.map(super::folder_launch_arg);
+        assert_eq!(paths, ["/tmp/Second folder", "/tmp/literal%20name", "/tmp/Third%20folder"]);
+    }
 
     /// "slow…" paths answer after 10 s, as a share whose server is gone does; "…dir" ones are folders.
     fn fake_is_dir(p: &std::path::Path) -> bool {
@@ -1572,6 +1603,11 @@ pub fn main() {
     // Not in the installation folder: the updater renames it, and Windows refuses while it is a working directory of this process
     // or of anything this process starts (`rf_win::ownfolder`). Before everything else, so that every child inherits the way out.
     rf_win::ownfolder::leave();
+    // `--menu-ask <class id> <kind> <path>…`: one right-click menu extension asked in a process of its own (see rf_win::menuskip)
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|a| a == rf_win::menuskip::ARG) {
+        rf_win::menuskip::helper_main();
+    }
     // `--open-with-folder <file> <property> <1|0>`: a file opened in a packaged app with its folder, from a process that ends at once
     // (see rf_win::neighbours::launch)
     if std::env::args().nth(1).as_deref() == Some(rf_win::neighbours::ARG) {
@@ -1772,7 +1808,7 @@ pub fn main() {
             let later = std::env::args()
                 .enumerate()
                 .skip(2)
-                .map(|(i, x)| (i, full_launch_path(&decode_file_uri_arg(x.trim().trim_matches('"')))))
+                .map(|(i, x)| (i, folder_launch_arg(&x)))
                 .find(|(_, x)| !x.is_empty() && !x.starts_with("--") && is_dir_bounded(PathBuf::from(x), std::time::Duration::from_secs(2)) == Some(true));
             match later {
                 Some((i, x)) => {
@@ -1954,7 +1990,7 @@ pub fn main() {
     let more_folders: Vec<String> = if matches!(start, Some(Location::Path(_))) && select.is_none() {
         std::env::args()
             .skip(first_taken + 1)
-            .map(|a| full_launch_path(a.trim().trim_matches('"')))
+            .map(|a| folder_launch_arg(&a))
             .filter(|a| !a.is_empty() && !a.starts_with("--"))
             .collect()
     } else {
