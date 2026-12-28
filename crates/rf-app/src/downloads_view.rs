@@ -682,6 +682,57 @@ impl QueuePower {
     }
 }
 
+/// What "When queue finishes" goes by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueState {
+    /// Nothing has run since it was chosen.
+    Idle,
+    /// Downloads run, or wait for their turn.
+    Running,
+    /// Nothing runs, and not because all is done: the computer stays on.
+    Held,
+    Finished,
+}
+
+/// The downloads that ran since "When queue finishes" was chosen. Paused or failed ones counted as finished, and the computer was
+/// turned off with everything still to download.
+#[derive(Default)]
+struct QueueWatch {
+    /// ... and whether each was paused when last seen.
+    ran: std::collections::HashMap<String, bool>,
+}
+
+impl QueueWatch {
+    /// Those that ran and are not in the list any more: they ended, one way or another.
+    fn left(&self, live: &[Live]) -> Vec<String> {
+        self.ran.iter().filter(|(gid, paused)| !**paused && !live.iter().any(|d| d.gid == **gid)).map(|(gid, _)| gid.clone()).collect()
+    }
+
+    /// `failed`: those of `left` that ended with an error.
+    fn look(&mut self, live: &[Live], failed: &std::collections::HashSet<String>) -> QueueState {
+        let mut running = false;
+        for d in live {
+            if !d.seeding && matches!(d.status.as_str(), "active" | "waiting") {
+                running = true;
+                self.ran.insert(d.gid.clone(), false);
+            } else if let Some(paused) = self.ran.get_mut(&d.gid) {
+                *paused = !d.seeding && !d.seed_paused;
+            }
+        }
+        // (one that was paused and then taken off the list was given up, not finished)
+        self.ran.retain(|gid, paused| !*paused || live.iter().any(|d| d.gid == *gid));
+        if running {
+            QueueState::Running
+        } else if self.ran.is_empty() {
+            QueueState::Idle
+        } else if self.ran.values().any(|paused| *paused) || self.ran.keys().all(|gid| failed.contains(gid)) {
+            QueueState::Held
+        } else {
+            QueueState::Finished
+        }
+    }
+}
+
 pub struct DownloadsView {
     rpc: Option<Rpc>,
     /// `None`: the add-on is not running.
@@ -742,7 +793,7 @@ pub struct DownloadsView {
     tracker_peers: Option<Value>,
     /// "When queue finishes…": what to do, whether a download ran since it was chosen, and the seconds left before it is done.
     queue_power: QueuePower,
-    queue_armed: bool,
+    queue_watch: QueueWatch,
     queue_waiting_extract: bool,
     power_countdown: Option<(QueuePower, u32)>,
     hibernate_offered: bool,
@@ -796,7 +847,8 @@ impl DownloadsView {
                 if limits_due {
                     last_limits = Some(std::time::Instant::now());
                 }
-                let (rpc, live, trk_data, limits_new) = cx
+                let watched = this.update(cx, |v, _| (v.queue_power != QueuePower::Off).then(|| v.queue_watch.ran.clone())).ok().flatten();
+                let (rpc, live, trk_data, limits_new, failed) = cx
                     .background_executor()
                     .spawn(async move {
                         let (r, l) = fetch(&rpc, allow_autostart, &expanded);
@@ -805,7 +857,12 @@ impl DownloadsView {
                             (g, trackers, peers)
                         });
                         let limits_new = limits_due && crate::hyperdownload::look_at_limits(r.as_ref());
-                        (r, l, trk, limits_new)
+                        let ended = watched.zip(l.as_deref()).map(|(ran, live)| QueueWatch { ran }.left(live)).unwrap_or_default();
+                        let is_error = |gid: &String| {
+                            r.as_ref().and_then(|r| r.call("aria2.tellStatus", vec![json!(gid)]).ok()).is_some_and(|s| s.get("status").and_then(Value::as_str) == Some("error"))
+                        };
+                        let failed: std::collections::HashSet<String> = ended.into_iter().filter(is_error).collect();
+                        (r, l, trk, limits_new, failed)
                     })
                     .await;
                 let reload = this.update(cx, |v, cx| {
@@ -889,21 +946,25 @@ impl DownloadsView {
                         cx.notify();
                     }
                     // "When queue finishes…": the countdown starts when nothing is left to download
-                    let any_active_dl = v.live.as_ref().is_some_and(|l| l.iter().any(|d| !d.seeding && matches!(d.status.as_str(), "active" | "waiting")));
+                    // (an add-on that does not answer has not finished: the computer stays on)
+                    let queue = match (&v.live, v.queue_power) {
+                        (_, QueuePower::Off) => QueueState::Idle,
+                        (Some(live), _) => v.queue_watch.look(live, &failed),
+                        (None, _) if v.power_countdown.is_some() => QueueState::Finished,
+                        (None, _) => QueueState::Idle,
+                    };
                     if v.queue_power == QueuePower::Off {
-                        v.queue_armed = false;
+                        v.queue_watch = QueueWatch::default();
                         v.queue_waiting_extract = false;
                         v.power_countdown = None;
                         last_countdown_tick = None;
-                    } else if any_active_dl {
-                        v.queue_armed = true;
+                    } else if matches!(queue, QueueState::Running | QueueState::Held) {
                         v.queue_waiting_extract = false;
                         if v.power_countdown.take().is_some() {
                             last_countdown_tick = None;
                             cx.notify();
                         }
-                    } else if v.queue_armed && (v.live.is_some() || v.power_countdown.is_some()) {
-                        // (an add-on that does not answer has not finished: the computer stays on)
+                    } else if queue == QueueState::Finished {
                         if crate::hyperdownload::active_auto_extracts() > 0 {
                             if !v.queue_waiting_extract {
                                 v.queue_waiting_extract = true;
@@ -924,7 +985,7 @@ impl DownloadsView {
                                         last_countdown_tick = Some(std::time::Instant::now());
                                         if secs <= 1 {
                                             v.power_countdown = None;
-                                            v.queue_armed = false;
+                                            v.queue_watch = QueueWatch::default();
                                             v.queue_power = QueuePower::Off;
                                             if let Some(dock_act) = act.to_dock_action() {
                                                 std::thread::spawn(move || {
@@ -1066,7 +1127,7 @@ impl DownloadsView {
             tracker_meta: None,
             tracker_peers: None,
             queue_power: QueuePower::Off,
-            queue_armed: false,
+            queue_watch: QueueWatch::default(),
             queue_waiting_extract: false,
             power_countdown: None,
             hibernate_offered,
@@ -3726,7 +3787,7 @@ impl Render for DownloadsView {
                                 .on_click(move |_, _, cx| {
                                     let _ = m.update(cx, |v, cx| {
                                         v.power_countdown = None;
-                                        v.queue_armed = false;
+                                        v.queue_watch = QueueWatch::default();
                                         v.queue_power = QueuePower::Off;
                                         cx.notify();
                                     });
@@ -3987,7 +4048,7 @@ impl DownloadsView {
                 .on_click(move |_, _, cx| {
                     let _ = m.update(cx, |v, cx| {
                         v.queue_power = v.queue_power.next(hib_ok);
-                        v.queue_armed = false;
+                        v.queue_watch = QueueWatch::default();
                         v.power_countdown = None;
                         v.queue_waiting_extract = false;
                         cx.notify();
@@ -6044,8 +6105,61 @@ impl Global for OpenWindow {}
 #[cfg(test)]
 mod tests {
     // (not `super::*`: the toolkit's glob import brings a `test` attribute of its own)
-    use super::{PeerRow, live_of, peer_row, source_tip};
+    use super::{Live, PeerRow, QueueState, QueueWatch, live_of, peer_row, source_tip, torrent_moves};
     use serde_json::json;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_moved_torrent_is_found_where_it_was_moved_to() {
+        let dest = Path::new(r"E:\New");
+        let moved = |srcs: &[&str], dir: &str, count| {
+            let srcs: Vec<PathBuf> = srcs.iter().map(PathBuf::from).collect();
+            let (moves, root) = torrent_moves(&srcs, Path::new(dir), "Show", count, dest).unwrap();
+            // hyperdownload looks for each file at its old place in the torrent, below the new folder
+            for (src, to) in &moves {
+                assert_eq!(src.strip_prefix(dir).ok().filter(|r| !r.as_os_str().is_empty()).map_or(root.clone(), |r| root.join(r)), *to);
+            }
+            (moves[0].1.display().to_string(), crate::hyperdownload::torrent_dir_options(&root, "Show", count))
+        };
+        let adds_name = json!({ "dir": r"E:\New" });
+        let itself = |dir: &str| json!({ "dir": dir, "hd-own-folder": "false" });
+        // its own folder, and one file chosen of several in it
+        assert_eq!(moved(&[r"D:\Show"], r"D:\Show", 3), (r"E:\New\Show".into(), adds_name.clone()));
+        assert_eq!(moved(&[r"D:\Show\s1\a.mkv"], r"D:\Show", 3), (r"E:\New\Show\s1\a.mkv".into(), adds_name.clone()));
+        // a folder the user named, files that lie loose, and a torrent of one file
+        assert_eq!(moved(&[r"D:\Mine"], r"D:\Mine", 3), (r"E:\New\Mine".into(), itself(r"E:\New\Mine")));
+        assert_eq!(moved(&[r"D:\a.mkv", r"D:\b\c.mkv"], r"D:\", 3), (r"E:\New\a.mkv".into(), itself(r"E:\New")));
+        assert_eq!(moved(&[r"D:\a.mkv"], r"D:\", 1), (r"E:\New\a.mkv".into(), adds_name));
+    }
+
+    #[test]
+    fn a_paused_or_failed_queue_has_not_finished() {
+        let row = |gid: &str, status: &str, seeding: bool| Live { gid: gid.into(), status: status.into(), seeding, ..Default::default() };
+        let none = std::collections::HashSet::new();
+        let mut q = QueueWatch::default();
+        assert_eq!(q.look(&[row("old", "paused", false)], &none), QueueState::Idle, "nothing ran");
+        assert_eq!(q.look(&[row("a", "active", false), row("b", "waiting", false), row("old", "paused", false)], &none), QueueState::Running);
+        assert_eq!(q.look(&[row("a", "paused", false), row("b", "paused", false)], &none), QueueState::Held, "all paused by hand");
+        assert_eq!(q.look(&[row("a", "active", false), row("b", "paused", false)], &none), QueueState::Running);
+        assert_eq!(q.look(&[row("b", "paused", false)], &none), QueueState::Held);
+        assert_eq!(q.look(&[row("b", "active", false)], &none), QueueState::Running);
+        assert_eq!(q.look(&[row("b", "active", true), row("old", "paused", false)], &none), QueueState::Finished, "it seeds; the old one never ran");
+
+        // all of them failed: no reason to turn the computer off; some did: the rest is done
+        let mut q = QueueWatch::default();
+        q.look(&[row("a", "active", false), row("b", "active", false)], &none);
+        let mut left = q.left(&[]);
+        left.sort();
+        assert_eq!(left, ["a", "b"]);
+        assert_eq!(q.look(&[], &left.iter().cloned().collect()), QueueState::Held);
+        assert_eq!(q.look(&[], &["a".to_string()].into()), QueueState::Finished);
+
+        // paused, then taken off the list: given up
+        let mut q = QueueWatch::default();
+        q.look(&[row("a", "active", false)], &none);
+        q.look(&[row("a", "paused", false)], &none);
+        assert_eq!(q.look(&[], &none), QueueState::Idle);
+    }
 
     #[test]
     #[cfg(target_os = "linux")]
