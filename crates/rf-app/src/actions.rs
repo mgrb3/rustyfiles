@@ -142,6 +142,9 @@ gpui::actions!(
         CloseActivePane,
         /// The folder of the pane in use in the other pane too (issue 2881).
         ShowInOtherPane,
+        /// The selected folder (or browsable archive) in the other pane; a tab with one pane is split for it. It has no key until
+        /// one is given to it in Settings › Shortcuts.
+        OpenSelectedInOtherPane,
         OpenInNewWindow,
         /// The selected folder (or browsable archive) in a new tab, as the context menu's row does (issue 5113).
         OpenSelectedInNewTab,

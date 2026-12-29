@@ -230,6 +230,7 @@ impl Workspace {
             .hover(|d| d.bg(p.hover).text_color(p.text))
             .child(Icon::new(L::Plus).size(icon::SM))
             .when(!rail, |d| d.child(t!("Yeni grup")))
+            .when(self.rail_stays(cx), |d| d.tooltip(|_, cx| rf_ui::tooltip::label(t!("Yeni grup"), cx)))
             .on_click(cx.listener(|_, _, window, cx| groups::new_group_dialog(Vec::new(), window, cx)))
             .into_any_element()
     }

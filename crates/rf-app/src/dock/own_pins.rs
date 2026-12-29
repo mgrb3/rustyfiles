@@ -168,7 +168,7 @@ pub fn register(island: WeakEntity<MiddleIsland>, cx: &mut App) {
 }
 
 /// Every middle island that is still there reads the pins again.
-fn reload_islands(cx: &mut App) {
+pub(super) fn reload_islands(cx: &mut App) {
     let islands: Vec<WeakEntity<MiddleIsland>> = cx.try_global::<Islands>().map(|i| i.0.clone()).unwrap_or_default();
     for island in islands {
         let _ = island.update(cx, |me, cx| me.reload_pins(cx));

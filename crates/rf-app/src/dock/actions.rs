@@ -18,6 +18,11 @@ pub fn place_args(place: Place) -> Vec<String> {
 }
 
 pub(crate) fn run_rustyfiles(args: Vec<String>) {
+    run_rustyfiles_here(args, None);
+}
+
+/// `here`: the screen its new window is to open on (`open_here::wish_place`).
+fn run_rustyfiles_here(args: Vec<String>, here: Option<super::open_here::Wish>) {
     std::thread::spawn(move || {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
@@ -26,8 +31,13 @@ pub(crate) fn run_rustyfiles(args: Vec<String>) {
                 return;
             }
         };
+        let follow = here.map(super::open_here::Wish::begin);
         if let Err(e) = std::process::Command::new(exe).args(&args).spawn() {
             log::warn!("dock: cannot start rustyfiles {args:?}: {e}");
+            return;
+        }
+        if let Some(follow) = follow {
+            follow.run();
         }
     });
 }
@@ -57,10 +67,10 @@ pub fn show_in_folder_args(path: &std::path::Path) -> Vec<String> {
     vec![format!("/select,{}", path.display())]
 }
 
-pub fn open_place(place: Place) {
+pub fn open_place(place: Place, here: Option<super::open_here::Wish>) {
     match place {
         Place::TaskManager => open_task_manager(),
-        _ => run_rustyfiles(place_args(place)),
+        _ => run_rustyfiles_here(place_args(place), here),
     }
 }
 
@@ -233,7 +243,7 @@ pub fn click_app_reporting(app: &DockApp, foreground: isize, here: Option<super:
     perform(action, launch, here, cursor, true, done);
 }
 
-/// A middle click on an app: another instance. `here` as for [`click_app_reporting`].
+/// A middle click on an app, or Shift and a left click (issue 7126): another instance. `here` as for [`click_app_reporting`].
 pub fn middle_click_app(app: &DockApp, here: Option<super::open_here::Wish>) {
     let action = rf_win::dock::model::middle_click_action();
     let cursor = rf_win::window::cursor_pos().unwrap_or((0, 0));
@@ -287,18 +297,12 @@ fn perform(action: ClickAction, launch: Option<Launch>, here: Option<super::open
 /// [`rf_win::dock::launch::perform`], with the Dock's own tray engine restoring already-running QQ/Weixin/WeChat instances via their
 /// native tray callback before falling back to hidden-window restoration or a fresh start.
 fn perform_in_app(action: ClickAction, launch: Option<&Launch>, cursor: (i32, i32), allow_tray_restore: bool) -> anyhow::Result<()> {
-    if action == ClickAction::Start && !allow_tray_restore {
-        return match launch {
-            Some(l) => rf_win::dock::launch::start(l),
-            None => Ok(()),
-        };
-    }
-    if action == ClickAction::Start
-        && allow_tray_restore
-        && let Some(l) = launch
-        && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
-    {
-        if restore_tray_chat_program(&exe, cursor) {
+    if action == ClickAction::Start {
+        let Some(l) = launch else { return Ok(()) };
+        if allow_tray_restore
+            && let Some(exe) = rf_win::dock::launch::resolve_tray_chat_program(l)
+            && restore_tray_chat_program(&exe, cursor)
+        {
             return Ok(());
         }
         return rf_win::dock::launch::start(l);
