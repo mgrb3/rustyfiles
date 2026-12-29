@@ -1534,7 +1534,7 @@ pub(crate) const LABELS: &[(&str, &str, Shown)] = &[
     ("addons_in_start", "Eklentiler Başlat menüsünde", Shown::Switch),
     ("hd_downloads", "İndirme klasörü", Shown::Name),
     ("hd_own_window", "İndirilenler ayrı pencerede açılsın", Shown::Switch),
-    ("hd_downloads_in_tab", "İndirilenler rustyfiles sekmesinde açılsın", Shown::Switch),
+    ("hd_downloads_in_tab", "İndirme penceresi", Shown::Name),
     ("hd_torrent_notices", "Torrent başlayınca ve bitince bildir", Shown::Switch),
     ("hd_ask_folder", "İndirmeden önce nereye kaydedileceğini sor", Shown::Switch),
     ("hd_bring_to_front", "İndirme başladığında rustyfiles'ı öne getir", Shown::Switch),

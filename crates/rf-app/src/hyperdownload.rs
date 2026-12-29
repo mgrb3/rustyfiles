@@ -1365,12 +1365,80 @@ pub fn look_at_limits(rpc: Option<&Rpc>) -> bool {
     std::mem::replace(&mut *LIMITS_SEEN.lock().unwrap_or_else(|e| e.into_inner()), now) != now
 }
 
+/// How videos are watched, by hyperdownload's own options.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watching {
+    /// "built-in", or the id of one of `players`.
+    pub player: String,
+    pub language: String,
+    pub remember: bool,
+    pub passthrough: bool,
+    /// A finished web video opens in DirectLook.
+    pub directlook: bool,
+    /// The players on this PC (id, name). `None`: not known, hyperdownload was not running.
+    pub players: Option<Vec<(String, String)>>,
+}
+
+static WATCHING_SEEN: std::sync::Mutex<Option<Watching>> = std::sync::Mutex::new(None);
+
+impl Default for Watching {
+    /// What hyperdownload has when nothing was ever changed.
+    fn default() -> Self {
+        Self { player: "built-in".into(), language: "tr".into(), remember: true, passthrough: false, directlook: false, players: None }
+    }
+}
+
+/// From hyperdownload's answer (text) or `options.json`; what is missing is `or`'s. Pure.
+fn watching_of(v: &Value, or: Watching) -> Watching {
+    let text = |k: &str, or: String| v.get(k).and_then(Value::as_str).map_or(or, str::to_string);
+    let on = |k: &str, or: bool| v.get(k).and_then(|x| x.as_bool().or_else(|| x.as_str()?.parse().ok())).unwrap_or(or);
+    Watching {
+        player: text("hd-player", or.player),
+        language: text("hd-subtitle-language", or.language),
+        remember: on("hd-remember-position", or.remember),
+        passthrough: on("hd-passthrough", or.passthrough),
+        directlook: on("hd-directlook", or.directlook),
+        players: or.players,
+    }
+}
+
+/// A code hyperdownload takes for the subtitles' language. Pure.
+pub fn is_language(code: &str) -> bool {
+    (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+/// As they were at the last look.
+pub fn watching() -> Watching {
+    WATCHING_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+}
+
+/// Looks at them again, as `look_at_limits` does. The players are asked for once: they do not change while hyperdownload runs.
+pub fn look_at_watching(rpc: Option<&Rpc>) -> bool {
+    let mut players = watching().players;
+    let answer = match rpc {
+        Some(r) if players.is_none() => r.call("hd.state", vec![]).ok().map(|mut state| {
+            let named = |v: &Value| Some((v["id"].as_str()?.to_string(), v["name"].as_str()?.to_string()));
+            players = state["players"].as_array().map(|all| all.iter().filter_map(named).collect());
+            state["options"].take()
+        }),
+        Some(r) => r.call("aria2.getGlobalOption", vec![]).ok(),
+        None => data_dir().and_then(|d| std::fs::read(d.join("options.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()),
+    };
+    let Some(answer) = answer else { return false };
+    let now = watching_of(&answer, Watching { players, ..Watching::default() });
+    WATCHING_SEEN.lock().unwrap_or_else(|e| e.into_inner()).replace(now.clone()) != Some(now)
+}
+
 /// Changes options of hyperdownload by their own names, starting it when it is not running (it writes them down itself). The new
 /// values show at once; when it refuses them, the ones it has come back.
 pub fn change_options(change: Value, cx: &mut gpui::App) {
     {
         let mut seen = LIMITS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
         *seen = limits_of(&change, *seen);
+    }
+    {
+        let mut seen = WATCHING_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        *seen = Some(watching_of(&change, seen.take().unwrap_or_default()));
     }
     cx.refresh_windows();
     cx.spawn(async move |cx| {
@@ -1382,9 +1450,11 @@ pub fn change_options(change: Value, cx: &mut gpui::App) {
                             log::warn!("hyperdownload refused a setting: {e}");
                         }
                         look_at_limits(Some(&rpc));
+                        look_at_watching(Some(&rpc));
                     }
                     Err(_) => {
                         look_at_limits(None);
+                        look_at_watching(None);
                     }
                 }
             })
@@ -2643,11 +2713,55 @@ impl gpui::Render for LinkForm {
 
 /// Same as [`ask_link`], automatically tagging started downloads with `category_id` when provided.
 pub fn ask_link_for_category(dir: PathBuf, category_id: Option<String>, window: &mut gpui::Window, cx: &mut gpui::App) {
+    let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
+    ask_links(initial, dir, category_id, window, cx)
+}
+
+/// What was dropped on the downloads page, sorted: the .torrent files, and the links (a link dragged out of a browser arrives as an
+/// internet shortcut, a `.url` file). Anything else is left out. Blocking: off the UI thread.
+fn sort_dropped(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let is = |p: &Path, ext: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    let torrents = paths.iter().filter(|p| is(p, "torrent") && p.is_file()).cloned().collect();
+    #[cfg(windows)]
+    let links = paths.iter().filter(|p| is(p, "url")).filter_map(|p| rf_win::internet_shortcut::read(p).ok()).map(|s| s.url).filter(|u| is_link(u)).collect();
+    #[cfg(not(windows))]
+    let links = Vec::new();
+    (torrents, links)
+}
+
+/// Links and .torrent files dropped on the downloads page: the links come up in the "Download from a link" question, the torrents
+/// start as from their own menu, in the download folder.
+pub fn dropped(paths: Vec<PathBuf>, window: &mut gpui::Window, cx: &mut gpui::App) {
+    let Some(dir) = download_folder(cx.global::<crate::settings::Settings>()) else { return };
+    let win = window.window_handle();
+    cx.spawn(async move |cx| {
+        let (torrents, links) = cx.background_executor().spawn(async move { sort_dropped(&paths) }).await;
+        cx.update(|cx| {
+            let _ = win.update(cx, |_, window, cx| {
+                if torrents.is_empty() && links.is_empty() {
+                    crate::prompt::notice(
+                        crate::t!("Bu indirilemez"),
+                        crate::t!("Buraya bir web bağlantısı, magnet bağlantısı ya da .torrent dosyası bırakın.").to_string(),
+                        window,
+                        cx,
+                    );
+                } else if !links.is_empty() {
+                    ask_links(links.join("\n"), dir.clone(), None, window, cx);
+                }
+            });
+            for file in torrents {
+                download_torrent(file, dir.clone(), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn ask_links(initial: String, dir: PathBuf, category_id: Option<String>, window: &mut gpui::Window, cx: &mut gpui::App) {
     use crate::prompt::{Body, Button, Kind};
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    let initial = cx.read_from_clipboard().and_then(|c| c.text()).map(|t| t.trim().to_string()).filter(|t| is_link(t)).unwrap_or_default();
     let cat_title = category_id
         .as_deref()
         .and_then(|id| crate::hd_categories::load_arc().find(id).map(|c| c.name.clone()));
@@ -5786,6 +5900,44 @@ mod tests {
         assert_eq!(limits_of(&json!({ "max-overall-upload-limit": "500" }), LIMITS).up, 1);
         assert_eq!((minutes_of("09:05"), minutes_of("24:00"), minutes_of("9:60"), minutes_of("nine")), (Some(545), None, None, None));
         assert_eq!(clock_text(545), "09:05");
+    }
+
+    #[test]
+    fn how_videos_are_watched_is_read_from_the_answer_and_from_the_file() {
+        use super::{Watching, is_language, watching_of};
+        assert_eq!(watching_of(&json!({}), Watching::default()), Watching::default());
+        let rpc = json!({ "hd-player": "vlc", "hd-subtitle-language": "en", "hd-remember-position": "false", "hd-directlook": "true" });
+        let file = json!({ "hd-player": "vlc", "hd-subtitle-language": "en", "hd-remember-position": false, "hd-directlook": true });
+        let known = Watching { players: Some(vec![("vlc".into(), "VLC".into())]), ..Watching::default() };
+        let got = watching_of(&rpc, known.clone());
+        assert_eq!(got, watching_of(&file, known.clone()));
+        assert_eq!((got.player.as_str(), got.language.as_str(), got.remember, got.passthrough, got.directlook), ("vlc", "en", false, false, true));
+        assert_eq!(got.players, known.players);
+        assert!(is_language("tr") && is_language("eng") && !is_language("t") && !is_language("1a") && !is_language("english"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drop_gives_its_links_and_torrents_and_leaves_the_rest() {
+        let dir = std::env::temp_dir().join(format!("rf-hd-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let paths = [
+            file("Page.url", "[InternetShortcut]\r\nURL=https://example.com/a.zip\r\n"),
+            file("Magnet.URL", "[InternetShortcut]\r\nURL=magnet:?xt=urn:btih:abc\r\n"),
+            file("Mail.url", "[InternetShortcut]\r\nURL=mailto:a@example.com\r\n"),
+            file("Film.torrent", "d4:infode"),
+            file("photo.png", "x"),
+            dir.join("gone.torrent"),
+        ];
+        let (torrents, links) = super::sort_dropped(&paths);
+        assert_eq!(torrents, [dir.join("Film.torrent")]);
+        assert_eq!(links, ["https://example.com/a.zip", "magnet:?xt=urn:btih:abc"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

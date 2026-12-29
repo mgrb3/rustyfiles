@@ -58,6 +58,7 @@ mod hd_categories;
 #[cfg(windows)]
 mod hyperdrive;
 mod hd_history;
+mod hd_look;
 mod downloads_view;
 mod archive_dialog;
 mod archive_edits;
@@ -1823,7 +1824,9 @@ pub fn main() {
     // jump list task "New window"
     let new_window = arg.as_deref() == Some(rf_win::jumplist::NEW_WINDOW_ARG);
     // `--downloads`: HyperDownload's window (a running rustyfiles opens it; a first start opens it beside its own window)
-    let downloads_window = arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
+    let downloads_page = arg.as_deref() == Some(downloads_view::PAGE_ARG);
+    let downloads_window = downloads_page || arg.as_deref() == Some(downloads_view::LAUNCH_ARG);
+    let downloads_msg = if downloads_page { downloads_view::PAGE_ARG } else { downloads_view::LAUNCH_ARG };
     // (`--hd-follow=` is not a folder either: it was handed to Explorer, which opened Documents, and the download was never shown)
     let arg = arg.filter(|_| !new_window && !downloads_window && hd_follow.is_none() && hd_open.is_none());
     let win_e = arg.as_deref() == Some(workspace::WIN_E_ARG);
@@ -2067,7 +2070,7 @@ pub fn main() {
         _ if open_look_settings => format!("{}{}", settings_view::OPEN_PAGE_PREFIX, settings_arg.as_deref().unwrap_or_default()),
         _ if pick.is_some() => format!("{}{}", picker::PICK_PREFIX, pick.as_deref().unwrap_or_default()),
         _ if new_window => rf_win::jumplist::NEW_WINDOW_ARG.to_string(),
-        _ if downloads_window => downloads_view::LAUNCH_ARG.to_string(),
+        _ if downloads_window => downloads_msg.to_string(),
         _ if quick_search => quick_search::LAUNCH_ARG.to_string(),
         _ if hd_follow.is_some() => format!("{}{}", hyperdownload::FOLLOW_PREFIX, hd_follow.as_deref().unwrap_or_default()),
         _ if hd_open_payload.is_some() => format!("{}{}", hyperdownload::OPEN_PREFIX, hd_open_payload.as_deref().unwrap_or_default()),
@@ -2187,7 +2190,7 @@ pub fn main() {
         });
     }
     if downloads_window {
-        let _ = ipc_tx.unbounded_send(downloads_view::LAUNCH_ARG.to_string());
+        let _ = ipc_tx.unbounded_send(downloads_msg.to_string());
     }
     if let Some(rx) = shell_select {
         let tx = ipc_tx.clone();
