@@ -2644,6 +2644,20 @@ fn may_save_session(restored_saved: bool, had_saved: bool, continues: bool) -> b
     restored_saved || !had_saved || !continues
 }
 
+/// The last tab was closed (Ctrl+W, its x), and the window with it: the next start has no tab to bring back. It came back beside the
+/// Home or This PC that was asked for. When rustyfiles does not start with the saved tabs nothing brings them back, and they stay for
+/// "Use the tabs open now" in Settings.
+fn forget_closed_session(s: &mut crate::settings::Settings) {
+    if s.startup != crate::settings::StartupPref::Continue {
+        return;
+    }
+    s.session_tabs.clear();
+    s.session_panes.clear();
+    s.session_tab_marks.clear();
+    s.session_tab_used.clear();
+    s.session_active = 0;
+}
+
 /// Bounded cache of verified configured startup/new-tab folder paths so Win+E, startup, and
 /// Ctrl+T avoid blocking the UI thread on `is_dir()` or `is_network_path()`.
 #[derive(Debug, Default)]
@@ -5528,6 +5542,11 @@ impl Workspace {
             // the last window must vanish at once, before the save and the indexer's shutdown (issue 3699).
             Self::hide_window(window);
             self.save_session(window, cx);
+            // (closing the window keeps its tabs for the next start; a tab that was closed itself is not one of them, issue 456)
+            if self.may_save_session {
+                cx.update_global::<crate::settings::Settings, _>(|s, _| forget_closed_session(s));
+                cx.global::<crate::settings::Settings>().save();
+            }
             Self::release_preview_host(window);
             window.remove_window();
             return;
@@ -17637,6 +17656,31 @@ mod launch_tests {
         assert!(may_save_session(true, false, true));
         // rustyfiles starts with Home or chosen pages: nothing restores the saved tabs, and any window keeps them current
         assert!(may_save_session(false, true, false));
+    }
+
+    #[test]
+    fn a_last_tab_that_was_closed_does_not_come_back() {
+        use super::{Location, WIN_E_ARG, WindowStart, forget_closed_session, launch_window_start};
+        let mut prefs = crate::settings::Settings {
+            run_in_background: true,
+            startup: crate::settings::StartupPref::Continue,
+            session_tabs: vec![r"C:\Closed".into()],
+            ..Default::default()
+        };
+        // the window was closed: its tab comes back, with the place that was asked for in front (issues 1516 and 3333)
+        for msg in [WIN_E_ARG, "shell:MyComputerFolder"] {
+            assert_eq!(launch_window_start(msg, false, Location::this_pc(), &prefs), WindowStart::RestoreAndAdd(Location::this_pc()));
+        }
+        // the tab itself was closed: only the place that was asked for opens
+        forget_closed_session(&mut prefs);
+        for msg in [WIN_E_ARG, "shell:MyComputerFolder"] {
+            assert_eq!(launch_window_start(msg, false, Location::this_pc(), &prefs), WindowStart::At(Location::this_pc()));
+        }
+        // rustyfiles starts with chosen pages: "Use the tabs open now" still has the tabs
+        prefs.startup = crate::settings::StartupPref::Pages;
+        prefs.session_tabs = vec![r"C:\Docs".into()];
+        forget_closed_session(&mut prefs);
+        assert_eq!(prefs.session_tabs, vec![r"C:\Docs".to_string()]);
     }
 
     #[test]
