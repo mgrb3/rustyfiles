@@ -4764,6 +4764,18 @@ pub const EN: &[(&str, &str)] = &[
     ("Bağlanmamış", "Not mounted"),
     // an option on the command line that rustyfiles does not know (issue 5696)
     ("Bilinmeyen seçenek:", "Unknown option:"),
+    ("Windows ayarı", "Windows setting"),
+    ("rustyfiles ile aynı", "Same as rustyfiles"),
+    ("İndirme penceresini değiştir", "Switch the downloads window"),
+    ("Şimdi: kenar çubuklu eski pencere", "Now: the old window with the sidebar"),
+    ("Şimdi: rustyfiles'ın yeni penceresi", "Now: the new window of rustyfiles"),
+    ("Yeni pencereye geç", "Switch to the new window"),
+    ("Eski pencereye geç", "Switch to the old window"),
+    ("İndirme pencerelerinin teması", "Theme of the downloads windows"),
+    ("Eski ve yeni pencere aynı görünümü kullanır", "The old and the new window share this look"),
+    ("İndirme pencerelerinin vurgu rengi", "Accent color of the downloads windows"),
+    ("İndirme pencerelerinin arka planı", "Background of the downloads windows"),
+    ("Siyah tema", "Black"),
 ];
 
 

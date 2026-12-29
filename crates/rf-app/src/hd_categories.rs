@@ -24,6 +24,34 @@ pub const COLORS: &[u32] = &[
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static IO_LOCK: Mutex<()> = Mutex::new(());
 static CACHE: Mutex<Option<std::sync::Arc<Store>>> = Mutex::new(None);
+/// The file as it was when `CACHE` was read from it or written to it: its time and size.
+static SEEN: Mutex<Option<(std::time::SystemTime, u64)>> = Mutex::new(None);
+
+fn stamp() -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(file()?).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// hyperdownload's own window has the same categories and writes the same file. When it did, the copy kept here is dropped, or the
+/// next change here would write over what was done there. Off the interface thread, or before a write.
+fn drop_if_changed_unlocked() -> bool {
+    let now = stamp();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.is_none() || now.is_none() || *SEEN.lock().unwrap_or_else(|e| e.into_inner()) == now {
+        return false;
+    }
+    *cache = None;
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Looks whether another program changed the file, and reads it again then (off the interface thread).
+pub fn look_again() {
+    let _g = IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if drop_if_changed_unlocked() {
+        load_unlocked();
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Category {
@@ -200,6 +228,7 @@ fn load_unlocked() -> std::sync::Arc<Store> {
     if let Some(cached) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return std::sync::Arc::clone(cached);
     }
+    *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = stamp();
     let store = match file() {
         Some(f) if f.exists() => match std::fs::read(&f) {
             Ok(b) => read_store(&f, &b),
@@ -213,6 +242,7 @@ fn load_unlocked() -> std::sync::Arc<Store> {
 }
 
 fn load_for_write_unlocked() -> Option<Store> {
+    drop_if_changed_unlocked();
     if let Some(cached) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return Some((**cached).clone());
     }
@@ -240,6 +270,7 @@ fn save_unlocked(store: &Store) {
         if rename_retry(&tmp, &f).is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
+        *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = stamp();
     } else {
         let _ = std::fs::remove_file(&tmp);
     }

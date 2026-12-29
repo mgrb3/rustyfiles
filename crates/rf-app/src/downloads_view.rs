@@ -29,6 +29,9 @@ use crate::theme::{self, Palette};
 /// The start argument (and the message to a running rustyfiles) that opens HyperDownload's window.
 pub const LAUNCH_ARG: &str = "--downloads";
 
+/// The same, sent by the switch button of hyperdownload's own window: this page is the one that opens from now on.
+pub const PAGE_ARG: &str = "--downloads-page";
+
 /// How often the add-on is asked.
 const EVERY: Duration = Duration::from_millis(800);
 /// How many speed readings the skyline keeps (a minute).
@@ -858,6 +861,8 @@ impl DownloadsView {
                             (g, trackers, peers)
                         });
                         let limits_new = limits_due && crate::hyperdownload::look_at_limits(r.as_ref());
+                        // (hyperdownload's own window may have changed them)
+                        crate::hd_categories::look_again();
                         let ended = watched.zip(l.as_deref()).map(|(ran, live)| QueueWatch { ran }.left(live)).unwrap_or_default();
                         let is_error = |gid: &String| {
                             r.as_ref().and_then(|r| r.call("aria2.tellStatus", vec![json!(gid)]).ok()).is_some_and(|s| s.get("status").and_then(Value::as_str) == Some("error"))
@@ -5981,8 +5986,8 @@ static DOWNLOADS_WINDOW_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic:
 
 struct DownloadsWindow {
     view: Entity<DownloadsView>,
-    /// The window's HyperGlass when the backdrop setting is Glass (it opens on Mica and turns see-through once the engine runs).
-    glass: crate::glass_watch::WindowGlass,
+    /// The window's material and HyperGlass (it opens on Mica and turns see-through once the engine runs), in the look chosen for it.
+    frame: crate::hd_look::Frame,
 }
 
 impl Drop for DownloadsWindow {
@@ -5993,17 +5998,8 @@ impl Drop for DownloadsWindow {
 
 impl Render for DownloadsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let material = crate::theme::cleartype_material(WindowBackgroundAppearance::MicaBackdrop);
-        let p = Palette::for_window(window).on_material(material, window);
         // (follows the setting both ways: glass when it is Glass, its Mica back when it is not or the engine gives up)
-        self.glass.sync(
-            crate::theme::window_glass(),
-            p.dark,
-            material,
-            window,
-            cx,
-            |w: &mut DownloadsWindow| &mut w.glass,
-        );
+        let p = self.frame.follow(window, cx, |w: &mut DownloadsWindow| &mut w.frame.glass);
         v_flex()
             .relative()
             .size_full()
@@ -6021,6 +6017,26 @@ impl Render for DownloadsWindow {
     }
 }
 
+/// This page is the downloads window from now on, and it opens.
+pub fn switch_to_page(cx: &mut App) {
+    if !cx.global::<crate::settings::Settings>().hd_downloads_in_tab {
+        crate::settings::update(cx, |s| s.hd_downloads_in_tab = true);
+    }
+    open_window(cx);
+}
+
+/// hyperdownload's own window, the one with the sidebar, is the downloads window from now on. This one closes when it opened.
+pub fn switch_to_sidebar_window(cx: &mut App) {
+    if !crate::hyperdownload::open_window(Vec::new(), cx) {
+        return;
+    }
+    crate::settings::update(cx, |s| s.hd_downloads_in_tab = false);
+    if let Some(h) = cx.try_global::<OpenWindow>().and_then(|w| w.0) {
+        cx.set_global(OpenWindow(None));
+        let _ = h.update(cx, |_, window, _| window.remove_window());
+    }
+}
+
 /// HyperDownload's own window (the page's button); one at a time: a second ask brings the first forward.
 pub fn open_window(cx: &mut App) {
     if let Some(h) = cx.try_global::<OpenWindow>().and_then(|w| w.0)
@@ -6030,7 +6046,7 @@ pub fn open_window(cx: &mut App) {
             if hwnd == 0 || rf_win::switcher::activate::activate(&mut rf_win::switcher::activate::Win32Ops, hwnd) == rf_win::switcher::activate::Outcome::Gone {
                 window.activate_window();
             }
-            w.glass.notify_shown();
+            w.frame.glass.notify_shown();
         })
         .is_ok()
     {
@@ -6059,7 +6075,8 @@ pub fn open_window(cx: &mut App) {
         });
         let view = cx.new(|cx| DownloadsView::new(true, cx));
         DOWNLOADS_WINDOW_OPEN.store(true, std::sync::atomic::Ordering::Release);
-        cx.new(|_| DownloadsWindow { view, glass: Default::default() })
+        let frame = crate::hd_look::Frame::new(window, cx);
+        cx.new(|_| DownloadsWindow { view, frame })
     });
     cx.spawn(async move |cx| {
         let result = opened.await;

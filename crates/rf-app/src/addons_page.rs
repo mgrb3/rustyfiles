@@ -1852,6 +1852,9 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 out.push(card(p, L::Settings, t!("hyperdownload'ın kendi ayarları"), Some(t!("Hız sınırı, sıra ve torrent ayarları hyperdownload'ın penceresinde")),
                     button("hd-window-settings", p, t!("Aç"), |_, cx| { crate::hyperdownload::open_window(vec!["--settings".into()], cx); })));
             }
+            if has_window_exe {
+                out.extend(crate::hd_look::settings_cards(p, cx));
+            }
             out.push(download_folder_card(p, cx));
             let ask_folder = cx.global::<crate::settings::Settings>().hd_ask_folder;
             out.push(card(

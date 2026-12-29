@@ -110,6 +110,8 @@ pub struct DialogView {
     card_h: Rc<Cell<f32>>,
     glass: Option<crate::glass_watch::PopupGlass>,
     _glass_watch: Option<Task<()>>,
+    /// The look of hyperdownload's window, for a question that window asks.
+    _look: Option<crate::hd_look::Member>,
     surface: Popup,
     /// Optional callback fired at most once when the dialog is dismissed (Esc, `close()`, or replaced) without pressing a button.
     dismiss: DismissHandle,
@@ -479,6 +481,7 @@ fn show_windowed(parts: Parts, restore: Option<FocusHandle>, owner_hwnd: isize, 
         let view = make_view(parts, Some(owner), w, cx);
         view.update(cx, |v, cx| {
             v.surface = surface;
+            v._look = crate::hd_look::Member::like(owner, w);
             if surface.glass() {
                 v.glass = Some(crate::glass_watch::PopupGlass::start_panel(hwnd, dark));
                 v._glass_watch = Some(crate::glass_watch::watch(cx, |t: &mut DialogView| t.glass.as_mut()));
@@ -623,6 +626,7 @@ fn make_view(parts: Parts, owner: Option<AnyWindowHandle>, window: &mut Window, 
             card_h: Rc::new(Cell::new(0.)),
             glass: None,
             _glass_watch: None,
+            _look: None,
             surface: Popup::Card,
             dismiss,
             _sub: sub,
@@ -842,6 +846,7 @@ impl DialogView {
 impl Render for DialogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::for_window(window);
+        crate::hd_look::fields(&p, window, cx);
         let normal_hover = p.dialog_button_hover();
         let normal_pressed = p.dialog_button_pressed();
         let windowed = self.owner.is_some();
