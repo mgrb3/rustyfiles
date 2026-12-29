@@ -5543,7 +5543,7 @@ impl Workspace {
             Self::hide_window(window);
             self.save_session(window, cx);
             // (closing the window keeps its tabs for the next start; a tab that was closed itself is not one of them, issue 456)
-            if self.may_save_session {
+            if self.may_save_session && self.picker.is_none() {
                 cx.update_global::<crate::settings::Settings, _>(|s, _| forget_closed_session(s));
                 cx.global::<crate::settings::Settings>().save();
             }
