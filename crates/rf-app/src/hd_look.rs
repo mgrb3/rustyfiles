@@ -211,9 +211,9 @@ pub fn fields(p: &Palette, window: &Window, cx: &mut App) {
 
 type Choice = (&'static str, bool, fn(&mut Own));
 
-/// The rows in Settings > Add-ons > hyperdownload: the look both windows take, and the button that goes to the other window.
+/// The rows in Settings > Add-ons > hyperdownload: the look both windows take.
 pub fn settings_cards(p: &Palette, cx: &App) -> Vec<AnyElement> {
-    use crate::settings_view::{button, card};
+    use crate::settings_view::card;
     // (the other program may have changed the file since; Settings does not draw all the time, so it is looked at when it draws)
     cx.spawn(async move |cx| {
         if cx.background_executor().spawn(async { look_again() }).await {
@@ -251,17 +251,7 @@ pub fn settings_cards(p: &Palette, cx: &App) -> Vec<AnyElement> {
                 .on_click(move |_, _, cx| choose(|o| o.accent = Some(color), cx)),
         );
     }
-    let sidebar_window = !cx.global::<crate::settings::Settings>().hd_downloads_in_tab;
     vec![
-        card(
-            p,
-            L::Repeat,
-            t!("İndirme penceresini değiştir"),
-            Some(if sidebar_window { t!("Şimdi: kenar çubuklu eski pencere") } else { t!("Şimdi: rustyfiles'ın yeni penceresi") }),
-            button("hd-switch-window", p, if sidebar_window { t!("Yeni pencereye geç") } else { t!("Eski pencereye geç") }, move |_, cx| {
-                if sidebar_window { crate::downloads_view::switch_to_page(cx) } else { crate::downloads_view::switch_to_sidebar_window(cx) }
-            }),
-        ),
         card(p, L::SunMoon, t!("İndirme pencerelerinin teması"), Some(t!("Eski ve yeni pencere aynı görünümü kullanır")), pills("hd-look-theme", p, &themes)),
         card(p, L::Palette, t!("İndirme pencerelerinin vurgu rengi"), None, accents.into_any_element()),
         card(p, L::AppWindow, t!("İndirme pencerelerinin arka planı"), None, pills("hd-look-ground", p, &grounds)),
@@ -274,6 +264,11 @@ fn pills(id: &'static str, p: &Palette, choices: &[Choice]) -> AnyElement {
 }
 
 fn pill(id: impl Into<ElementId>, p: &Palette, label: &'static str, on: bool, set: fn(&mut Own)) -> AnyElement {
+    choice(id, p, label, on, move |cx| choose(set, cx))
+}
+
+/// One answer of a row that lets one of a few be chosen.
+pub fn choice(id: impl Into<ElementId>, p: &Palette, label: impl Into<SharedString>, on: bool, run: impl Fn(&mut App) + 'static) -> AnyElement {
     let hover = p.hover;
     div()
         .id(id)
@@ -290,8 +285,8 @@ fn pill(id: impl Into<ElementId>, p: &Palette, label: &'static str, on: bool, se
         .text_color(if on { p.accent } else { p.text_secondary })
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .child(label)
-        .on_click(move |_, _, cx| choose(set, cx))
+        .child(label.into())
+        .on_click(move |_, _, cx| run(cx))
         .into_any_element()
 }
 

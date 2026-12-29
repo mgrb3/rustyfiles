@@ -3705,6 +3705,14 @@ impl Render for DownloadsView {
             .text_color(p.text)
             .track_focus(&self.focus_handle)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.clear_selection(cx)))
+            .drag_over::<ExternalPaths>({
+                let over = p.accent.opacity(0.12);
+                move |s, _, _, _| s.bg(over)
+            })
+            .on_drop(|files: &ExternalPaths, window, cx| {
+                cx.stop_propagation();
+                crate::hyperdownload::dropped(files.paths().to_vec(), window, cx);
+            })
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.end_drag_select()))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, _| {
                 if (this.dragging_select || this.dragging_done) && ev.pressed_button != Some(MouseButton::Left) {
@@ -5668,9 +5676,9 @@ fn show_done_menu(
     let multi = selected_paths.len() > 1;
     let target_paths = if selected_paths.is_empty() { vec![e.path.clone()] } else { selected_paths };
     if !multi && there {
-        let p_open = e.path.clone();
+        let (p_open, web) = (e.path.clone(), !e.torrent);
         items.push(Item::action(t!("Dosyayı aç"), icon(L::ExternalLink), move |_, cx| {
-            crate::folder_view::open_in_background(p_open.clone(), cx);
+            open_finished(p_open.clone(), web, cx);
         }));
         let p_show = e.path.clone();
         items.push(Item::action(t!("Klasörde göster"), icon(L::FolderOpen), move |window, cx| {
@@ -5874,7 +5882,7 @@ fn done_row(
     p: &Palette,
     me: WeakEntity<DownloadsView>,
 ) -> AnyElement {
-    let (open, show, forget, ctx_entry) = (e.path.clone(), e.path.clone(), e.path.clone(), e.clone());
+    let (open, web, show, forget, ctx_entry) = (e.path.clone(), !e.torrent, e.path.clone(), e.path.clone(), e.clone());
     let (p_sel, p_drag, p_ctx) = (e.path.clone(), e.path.clone(), e.path.clone());
     let (m_sel, m_drag, m_ctx) = (me.clone(), me.clone(), me);
     let when = format::datetime(e.finished_ms);
@@ -5919,7 +5927,7 @@ fn done_row(
         })
         .when(there, |d| d.on_click(move |ev, _, cx| {
             if ev.click_count() >= 2 {
-                crate::folder_view::open_in_background(open.clone(), cx);
+                open_finished(open.clone(), web, cx);
             }
         }))
         .child(div().size(px(32.)).flex_shrink_0().flex().items_center().justify_center().rounded(px(8.)).bg(p.card_bg).child(Icon::new(if e.torrent { L::FolderDown } else { L::FileCheck }).size(px(16.)).text_color(if there { p.accent } else { p.text_tertiary })))
@@ -6017,6 +6025,30 @@ impl Render for DownloadsWindow {
     }
 }
 
+/// Opens a finished download: a web video in DirectLook when hyperdownload is told so ("hd-directlook"), else with its program.
+fn open_finished(file: PathBuf, web: bool, cx: &mut App) {
+    if !web || !rf_convert::is_video(&rf_convert::ext_of(&file)) {
+        return crate::folder_view::open_in_background(file, cx);
+    }
+    cx.spawn(async move |cx| {
+        let look = cx
+            .background_executor()
+            .spawn(async {
+                crate::hyperdownload::look_at_watching(crate::hyperdownload::running().as_ref());
+                crate::hyperdownload::watching().directlook
+            })
+            .await;
+        cx.update(|cx| {
+            if look {
+                crate::look::ipc::send(crate::look::ipc::Msg::Show(file, crate::look::ShowOpts::default()), true);
+            } else {
+                crate::folder_view::open_in_background(file, cx);
+            }
+        });
+    })
+    .detach();
+}
+
 /// This page is the downloads window from now on, and it opens.
 pub fn switch_to_page(cx: &mut App) {
     if !cx.global::<crate::settings::Settings>().hd_downloads_in_tab {
@@ -6025,16 +6057,16 @@ pub fn switch_to_page(cx: &mut App) {
     open_window(cx);
 }
 
-/// hyperdownload's own window, the one with the sidebar, is the downloads window from now on. This one closes when it opened.
-pub fn switch_to_sidebar_window(cx: &mut App) {
+/// Opens hyperdownload's own window, the one with the sidebar, in place of this one. Whether it is there to open.
+pub fn open_sidebar_window(cx: &mut App) -> bool {
     if !crate::hyperdownload::open_window(Vec::new(), cx) {
-        return;
+        return false;
     }
-    crate::settings::update(cx, |s| s.hd_downloads_in_tab = false);
     if let Some(h) = cx.try_global::<OpenWindow>().and_then(|w| w.0) {
         cx.set_global(OpenWindow(None));
         let _ = h.update(cx, |_, window, _| window.remove_window());
     }
+    true
 }
 
 /// HyperDownload's own window (the page's button); one at a time: a second ask brings the first forward.
