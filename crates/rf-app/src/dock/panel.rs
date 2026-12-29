@@ -468,6 +468,10 @@ pub fn toggle_start_on(mon: MonId, cx: &mut App) {
     more::toggle_made(PanelId::START, mon, cx);
 }
 
+pub fn start_open(cx: &App) -> bool {
+    panel(cx).is_some_and(|p| p.open == Some(PanelId::START))
+}
+
 /// [`toggle_start`], and says whether it ended with the Start panel opened or closed as asked. False: it was asked to open and could
 /// not (a full-screen program in front, the dock being rebuilt, no glass to sit above); nothing happened. The keyboard layer needs
 /// the answer: it has already kept Windows' own Start shut by then.
@@ -1213,6 +1217,7 @@ pub fn shutdown(cx: &mut App) {
     super::island_menu::shutdown(cx);
     super::sys_menu::shutdown(cx);
     super::hover_preview::shutdown(cx);
+    super::start_menu::shutdown(cx);
     super::tray_tip::shutdown(cx);
     super::tray_strip::shutdown(cx);
     if !cx.has_global::<PanelHost>() {
@@ -1256,6 +1261,7 @@ pub fn only_panels_left(cx: &App) -> bool {
     mine.extend(super::hover_preview::window_ids(cx));
     mine.extend(super::tray_tip::window_ids(cx));
     mine.extend(super::lang_hint::window_ids(cx));
+    mine.extend(super::start_menu::window_ids(cx));
     let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
     crate::shell::cover::only_these_left(&open, &mine, &crate::shell::cover::window_ids(cx))
 }

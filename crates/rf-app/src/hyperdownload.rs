@@ -2403,14 +2403,17 @@ fn read_rpc(dir: &Path) -> Option<Rpc> {
 /// Whether the program behind `r` is there. One that is too busy to answer in time is: taken for a dead one, a second was started
 /// beside it on the same data (the add-on's own look does the same, its issue 35).
 fn answers(r: &Rpc) -> bool {
-    alive(&r.call("aria2.getVersion", vec![]))
+    is_there(&r.call("aria2.getVersion", vec![]))
 }
 
-fn alive(answer: &Result<Value, String>) -> bool {
-    match answer {
-        Ok(_) => true,
-        Err(e) => e.starts_with("timeout"),
-    }
+/// One too busy to answer in time is there too: taken for a dead one, its `rpc.json` was removed and nobody found it any more.
+fn is_there(answer: &Result<Value, String>) -> bool {
+    answer.as_ref().map_or_else(|e| e.starts_with("timeout"), |_| true)
+}
+
+/// Whether the add-on's answer says that it knows no download of that id (any more).
+fn is_forgotten(error: &str) -> bool {
+    error.eq_ignore_ascii_case("no such download")
 }
 
 /// How long an add-on that does not answer is asked before it is looked for anew.
@@ -2865,13 +2868,28 @@ pub fn connect() -> Result<Rpc, Unavailable> {
     cmd.env_remove("RUSTYFILES_CONFIG_DIR");
     cmd.spawn().map_err(|e| Unavailable::NoAnswer(format!("{}: {e}", exe.display())))?;
     let until = Instant::now() + Duration::from_secs(15);
+    let mut refused = None;
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(150));
-        if let Some(r) = read_rpc(&dir).filter(answers) {
-            return Ok(r);
+        if let Some(r) = read_rpc(&dir) {
+            let answer = r.call("aria2.getVersion", vec![]);
+            if is_there(&answer) {
+                return Ok(r);
+            }
+            refused = answer.err();
         }
     }
-    Err(Unavailable::NoAnswer("hyperdownload did not start".into()))
+    Err(Unavailable::NoAnswer(not_reached(refused.as_deref())))
+}
+
+/// What is said after the wait. The add-on writes `rpc.json` once it listens, so with a `refused` answer it did start and something on
+/// this PC stands between (a program that changes connections did, Discord 2026-12-28): "did not start" alone sent people looking for
+/// the wrong thing. Pure.
+fn not_reached(refused: Option<&str>) -> String {
+    match refused {
+        Some(e) => format!("hyperdownload started, but rustyfiles cannot reach it on 127.0.0.1 ({e}). A VPN, a proxy or a DPI bypass program may be in the way."),
+        None => "hyperdownload did not start".into(),
+    }
 }
 
 /// Whether hyperdownload has something to go on with: an unfinished file of its list (`jobs.json`) with its state beside it, or,
@@ -5206,7 +5224,7 @@ fn download_source_with_options_and_files(
                 let v = match rpc.call("aria2.tellStatus", vec![json!(tracked_gid)]) {
                     Ok(v) => v,
                     // taken off its list elsewhere (its own window, another rustyfiles): nothing left to follow
-                    Err(e) if e == "no such download" => return Ok(false),
+                    Err(e) if is_forgotten(&e) => return Ok(false),
                     Err(_) => {
                         // It ended, or was started again with another port and secret: the card asked the old one for ever.
                         let since = *silent.get_or_insert_with(Instant::now);
@@ -5755,10 +5773,10 @@ mod tests {
 
     #[test]
     fn a_busy_add_on_is_not_a_dead_one() {
-        assert!(super::alive(&Ok(json!({}))));
-        assert!(super::alive(&Err("timeout: global".into())));
-        assert!(!super::alive(&Err("io: Connection refused".into())));
-        assert!(!super::alive(&Err("Unauthorized".into())), "another program has the port now");
+        assert!(super::is_there(&Ok(json!({}))));
+        assert!(super::is_there(&Err("timeout: global".into())));
+        assert!(!super::is_there(&Err("io: Connection refused".into())));
+        assert!(!super::is_there(&Err("Unauthorized".into())), "another program has the port now");
     }
 
     /// A download taken from the browser keeps its address, not its GID; a link or a torrent file keeps what it was started with.
@@ -5824,6 +5842,27 @@ mod tests {
         assert_eq!((s.status.as_str(), s.total, s.done, s.speed), ("active", 1000, 250, 50));
         assert_eq!(s.path, Some(PathBuf::from("C:\\d\\a.zip")));
         assert_eq!(seen(&json!({ "files": [{ "path": "" }] })).path, None);
+    }
+
+    #[test]
+    fn an_add_on_that_started_but_cannot_be_reached_says_so() {
+        assert_eq!(not_reached(None), "hyperdownload did not start");
+        let text = not_reached(Some("io: Connection refused"));
+        assert!(text.contains("started, but") && text.contains("io: Connection refused"), "{text}");
+    }
+
+    #[test]
+    fn a_busy_add_on_is_not_taken_for_a_dead_one() {
+        assert!(super::is_there(&Ok(serde_json::json!({ "version": "1.37.0" }))));
+        assert!(super::is_there(&Err(ureq::Error::Timeout(ureq::Timeout::Global).to_string())));
+        assert!(!super::is_there(&Err(ureq::Error::ConnectionFailed.to_string())));
+    }
+
+    #[test]
+    fn a_download_the_add_on_forgot_is_told_from_one_that_cannot_be_asked_about_now() {
+        assert!(super::is_forgotten("no such download"));
+        assert!(!super::is_forgotten(&ureq::Error::Timeout(ureq::Timeout::Global).to_string()));
+        assert!(!super::is_forgotten(&ureq::Error::ConnectionFailed.to_string()));
     }
 
     #[test]

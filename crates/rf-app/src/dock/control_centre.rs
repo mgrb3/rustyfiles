@@ -90,6 +90,7 @@ use rf_win::sysstatus::wifi::{self, Listing, WifiSnapshot};
 use super::cc_model::{self, Area, Detail, Quick, QuickState, Section, Shown, Swap, Tile, Unfold, Words};
 use super::icons::{self, IconCache};
 use super::look::{Env, Palette};
+use super::row_glide::{RowGlide, row_height};
 use super::sysstate::{self, SysState};
 use crate::glass_watch::{self, PopupGlass};
 use crate::t;
@@ -207,6 +208,22 @@ impl Render for Ghost {
     }
 }
 
+/// A row of the Wi-Fi list: a network, or the line that says they are being looked for.
+#[derive(Clone)]
+enum WifiRow {
+    Searching,
+    Network { ssid: String, icon: L, note: Option<&'static str>, mark: Option<L> },
+}
+
+impl WifiRow {
+    fn ssid(&self) -> Option<String> {
+        match self {
+            WifiRow::Searching => None,
+            WifiRow::Network { ssid, .. } => Some(ssid.clone()),
+        }
+    }
+}
+
 pub struct CcView {
     hwnd: isize,
     popup: Option<PopupGlass>,
@@ -272,6 +289,10 @@ pub struct CcView {
     /// The network whose password is being asked for (a row with a field under its own), the field, and whether what was typed
     /// last cannot be a password (too short or too long).
     wifi_asking: Option<String>,
+    /// The rows of the Wi-Fi list, moving while networks come and go.
+    wifi_rows: RowGlide<WifiRow>,
+    /// How tall one of them is on this screen (`row_height`), for their places while they move.
+    wifi_row_h: f32,
     wifi_input: Option<Entity<InputState>>,
     wifi_bad: bool,
     /// The "Connect automatically" row under the field: ticked each time a password is asked for.
@@ -378,6 +399,8 @@ impl CcView {
             wired_ask: None,
             joining: None,
             wifi_asking: None,
+            wifi_rows: RowGlide::new(),
+            wifi_row_h: cc_model::DETAIL_ROW_H,
             wifi_input: None,
             wifi_bad: false,
             wifi_auto: true,
@@ -647,7 +670,7 @@ impl CcView {
             // an island growing into this panel: its glass is a shape in the window that the growth moves (grow_host.rs)
             self.popup = Some(match super::grow_host::shape_for_attach(PanelId::CONTROL_CENTRE, cx) {
                 Some((shape, radius)) => PopupGlass::start_dock_panel_shaped(self.hwnd, dark, shape, radius),
-                None => PopupGlass::start_dock_panel(self.hwnd, dark),
+                None => PopupGlass::start_island_panel(self.hwnd, dark),
             });
             self._watch = Some(glass_watch::watch(cx, |this: &mut Self| this.popup.as_mut()));
         }
@@ -1530,7 +1553,7 @@ impl CcView {
             items.push(match t {
                 Tile::Wifi => {
                     let w = self.wifi_now().unwrap_or_default();
-                    self.tile("cc-wifi", cc_model::wifi_icon(&w), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
+                    self.tile("cc-wifi", cc_model::wifi_icon(&w, net.as_ref()), cc_model::wifi_text(&w, net.as_ref(), words), None, look, act, Some(Switch::Radio(RadioKind::WiFi)), cx)
                 }
                 Tile::Network => match self.wired_card() {
                     // a wired card: the Ethernet tile, whose button turns it on and off
@@ -1946,6 +1969,13 @@ impl CcView {
         div().h(px(cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(div().truncate().child(text)).into_any_element()
     }
 
+    /// [`Self::detail_line`] for a sentence: two rows tall (`detail_rows` counts them), wrapped. On one line the end was cut off, and in
+    /// Polish that was the part that says what the permission is for (issue 3543).
+    fn detail_note(&self, text: &'static str, look: &Look) -> AnyElement {
+        let words = div().flex_1().min_w_0().line_clamp(2).child(text);
+        div().h(px(2.0 * cc_model::DETAIL_ROW_H)).flex_shrink_0().px(px(8.)).flex().items_center().text_sm().text_color(look.pal.text_secondary().hsla()).child(words).into_any_element()
+    }
+
     /// The last row of a detail: the way to Windows' own page for it.
     fn detail_link(&self, id: &'static str, text: &'static str, uri: &'static str, look: &Look, cx: &mut Context<Self>) -> AnyElement {
         self.detail_row((id, 0), Some(L::Settings), text.to_string(), None, None, look, Some(Rc::new(move |this, _, cx| this.open_settings(uri, cx))), cx)
@@ -2087,6 +2117,60 @@ impl CcView {
             .into_any_element()
     }
 
+    /// The rows the Wi-Fi list has now; `None` while it is no list (the radio is off, the location permission is missing).
+    fn wifi_rows_now(&self, cx: &App) -> Option<Vec<WifiRow>> {
+        let w = self.wifi_now()?;
+        if w.power != RadioPower::On || w.listing == Listing::Denied {
+            return None;
+        }
+        if w.networks.is_empty() {
+            return Some(vec![WifiRow::Searching]);
+        }
+        let sign_in = wants_sign_in(cx);
+        let connected_icon = cc_model::wifi_icon(&w, cx.try_global::<SysState>().and_then(|s| s.network.as_ref()));
+        let row = |n: &wifi::Network| {
+            let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
+            let portal = n.connected && sign_in;
+            let note = if portal {
+                Some(t!("Eylem gerekiyor"))
+            } else if n.connected {
+                Some(t!("Bağlı"))
+            } else if joining {
+                Some(t!("Bağlanıyor…"))
+            } else if n.known() {
+                Some(t!("Kayıtlı"))
+            } else {
+                None
+            };
+            // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
+            let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
+            let icon = if n.connected { connected_icon } else { cc_model::signal_icon(n.bars) };
+            WifiRow::Network { ssid: n.ssid.clone(), icon, note, mark }
+        };
+        Some(w.networks.iter().map(row).collect())
+    }
+
+    /// Gives the list's motion the rows of this frame. While a password is asked for the field stands between the rows: they
+    /// change at once then, as they do without animations.
+    fn sync_wifi_rows(&mut self, now: u64, cx: &App) {
+        let rows = if self.detail_now() == Some(Detail::Wifi) { self.wifi_rows_now(cx) } else { None };
+        match rows {
+            Some(rows) => self.wifi_rows.set(rows, WifiRow::ssid, now, crate::settings::animations() && self.wifi_asking.is_none()),
+            None => self.wifi_rows.clear(),
+        }
+    }
+
+    /// One row of the Wi-Fi list, at place `i`; without a place it is gone and only fading, and a click does nothing.
+    fn wifi_row(&self, row: &WifiRow, i: Option<usize>, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let WifiRow::Network { ssid, icon, note, mark } = row else {
+            return self.detail_line(t!("Ağlar aranıyor…"), look);
+        };
+        let name = ssid.clone();
+        let click = i.map(|_| Rc::new(move |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| this.choose_network(&name, window, cx)) as RowClick);
+        let id = i.map_or(("cc-wifi-gone", 0), |i| ("cc-wifi-net", i));
+        self.detail_row(id, Some(*icon), ssid.clone(), note.map(str::to_string), *mark, look, click, cx)
+    }
+
     /// Wi-Fi: its switch, the networks in range (see `choose_network` for what a click does), Windows' Wi-Fi page.
     fn detail_wifi(&self, look: &Look, cx: &mut Context<Self>) -> (AnyElement, Vec<AnyElement>) {
         let w = self.wifi_now().unwrap_or_default();
@@ -2096,36 +2180,28 @@ impl CcView {
             RadioPower::Off => rows.push(self.detail_line(t!("Wi-Fi kapalı"), look)),
             RadioPower::On if w.listing == Listing::Denied => {
                 // (the names of the networks in range are location data to Windows: with location off it does not give them)
-                rows.push(self.detail_line(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
+                rows.push(self.detail_note(t!("Ağları listelemek için Windows'ta konum izni gerekiyor"), look));
                 rows.push(self.detail_link("cc-wifi-location", t!("Konum ayarları"), "ms-settings:privacy-location", look, cx));
             }
-            RadioPower::On if w.networks.is_empty() => rows.push(self.detail_line(t!("Ağlar aranıyor…"), look)),
             RadioPower::On => {
-                let sign_in = wants_sign_in(cx);
-                for (i, n) in w.networks.iter().enumerate() {
-                    let joining = self.joining.as_ref().is_some_and(|(s, at)| *s == n.ssid && at.elapsed() < JOIN_WAIT);
-                    let portal = n.connected && sign_in;
-                    let note = if portal {
-                        Some(t!("Eylem gerekiyor"))
-                    } else if n.connected {
-                        Some(t!("Bağlı"))
-                    } else if joining {
-                        Some(t!("Bağlanıyor…"))
-                    } else if n.known() {
-                        Some(t!("Kayıtlı"))
-                    } else {
-                        None
-                    };
-                    let ssid = n.ssid.clone();
-                    let click: RowClick = Rc::new(move |this, window, cx| this.choose_network(&ssid, window, cx));
-                    // (the mark at the right: a way out to the browser for a network that wants a sign-in, else the lock of one with a password)
-                    let mark = if portal { Some(L::ExternalLink) } else { n.needs_password().then_some(L::Lock) };
-                    rows.push(self.detail_row(("cc-wifi-net", i), Some(cc_model::signal_icon(n.bars)), n.ssid.clone(), note.map(str::to_string), mark, look, Some(click), cx));
-                    // the network whose password is asked for: the field, right under its row
-                    if self.wifi_asking.as_deref() == Some(n.ssid.as_str()) {
-                        rows.extend(self.wifi_password_row(look, cx));
-                        rows.push(self.wifi_auto_row(look, cx));
+                let now = self.now_ms();
+                if self.wifi_rows.settled(now) {
+                    for d in self.wifi_rows.drawn(now) {
+                        rows.push(self.wifi_row(d.row, d.index, look, cx));
+                        // the network whose password is asked for: the field, right under its row
+                        if self.wifi_asking.is_some() && self.wifi_asking == d.row.ssid() {
+                            rows.extend(self.wifi_password_row(look, cx));
+                            rows.push(self.wifi_auto_row(look, cx));
+                        }
                     }
+                } else {
+                    // (every row at its own place, cut off where the list ends now: the rows under it stand there and never lie over one)
+                    let mut list = div().relative().w_full().h(px(self.wifi_rows.height(now) * self.wifi_row_h)).flex_shrink_0().overflow_hidden();
+                    for d in self.wifi_rows.drawn(now) {
+                        let row = self.wifi_row(d.row, d.index, look, cx);
+                        list = list.child(div().absolute().left_0().right_0().top(px(d.y * self.wifi_row_h)).opacity(d.opacity).child(row));
+                    }
+                    rows.push(list.into_any_element());
                 }
             }
         }
@@ -2500,8 +2576,10 @@ impl Render for CcView {
         if grown.is_none() {
             self.refit(cx);
         }
+        self.wifi_row_h = row_height(cc_model::DETAIL_ROW_H, window.scale_factor());
+        self.sync_wifi_rows(now, cx);
         if !frame.done || grown.is_some_and(|g| g.moving) || !self.unfold.settled(now)
-            || !self.sound_swap.settled(now) || !self.bright_swap.settled(now)
+            || !self.sound_swap.settled(now) || !self.bright_swap.settled(now) || !self.wifi_rows.settled(now)
         {
             window.request_animation_frame();
         }
