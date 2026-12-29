@@ -991,10 +991,15 @@ fn running_work(cx: &App) -> usize {
     cx.try_global::<status_center::OpsGlobal>().map_or(0, |g| g.0.read(cx).running()) + quick_search::launching() + hyperdownload::starting()
 }
 
+/// A window of the downloads is open: the downloads window, a torrent's file choice, or a question about a download.
+fn downloads_windows_open(cx: &App) -> bool {
+    downloads_view::window_open(cx) || torrent_choice::window_open(cx) || hyperdownload::standalone_window_open()
+}
+
 /// No window open and nothing under way: the process can end without the user losing anything (issue 7293).
 #[cfg(target_os = "linux")]
 fn idle_in_background(cx: &App) -> bool {
-    !workspace::any_main_window(cx) && !shell::desktop::window_open(cx) && running_work(cx) == 0
+    !workspace::any_main_window(cx) && !downloads_windows_open(cx) && !shell::desktop::window_open(cx) && running_work(cx) == 0
 }
 
 /// Quits now, or once running copy/move/delete operations finish (closing the window must not
@@ -1007,11 +1012,7 @@ pub(crate) fn quit_when_idle(cx: &mut App) {
     cx.spawn(async move |cx| loop {
         cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
         let done = cx.update(|cx| {
-            if workspace::any_main_window(cx)
-                || downloads_view::window_open(cx)
-                || torrent_choice::window_open(cx)
-                || hyperdownload::standalone_window_open()
-            {
+            if workspace::any_main_window(cx) || downloads_windows_open(cx) {
                 return Some(false);
             }
             (running_work(cx) == 0).then_some(true)
