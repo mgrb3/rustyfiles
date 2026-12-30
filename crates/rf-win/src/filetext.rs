@@ -139,7 +139,10 @@ fn cuts(img: &Bgra) -> Vec<u32> {
 pub fn read(path: &Path, pages: Option<Range<u32>>, stop: &AtomicBool, on_page: &mut dyn FnMut(u32, u32)) -> Result<String, Unread> {
     if !is_pdf(path) {
         // (one that does not say its size, a camera's own format: as large as those are)
-        let img = picture(path, crate::look::decode::dimensions(path).map_or(8000, side_for))?;
+        let size = crate::look::decode::dimensions(path);
+        let side = size.map_or(8000, side_for);
+        let giant = size.filter(|&(w, h)| u64::from(w) * u64::from(h) > MOST_PIXELS).and_then(|_| crate::look::decode::decode_giant(path, side));
+        let img = giant.map_or_else(|| picture(path, side), |img| Ok(flat(img)))?;
         if stop.load(Ordering::Relaxed) {
             return Err(Unread::Stopped);
         }
