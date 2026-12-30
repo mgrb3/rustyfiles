@@ -1826,14 +1826,15 @@ impl DownloadsView {
                 }));
             }
             if !row.torrent && (row.status == "paused" || row.status == "error") {
-                let (m, g, cur_u) = (me.clone(), row.gid.clone(), row.url.clone());
+                let (m, g) = (me.clone(), row.gid.clone());
                 items.push(Item::action(t!("Sürdürmek için yeni bağlantı yapıştır…"), icon(L::Link), move |window, cx| {
                     let m = m.clone();
                     let g = g.clone();
                     crate::prompt::show(
                         t!("Yeni bağlantı"),
                         Some(t!("Kısmi indirme korunarak yeni bir indirme bağlantısı yapıştırın:").to_string()),
-                        Some((cur_u.clone(), "https://…".to_string())),
+                        // (empty: with the old link in it, a pasted one landed behind it and made one broken link of the two)
+                        Some((String::new(), "https://…".to_string())),
                         vec![
                             crate::prompt::Button::new(t!("Uygula"), crate::prompt::Kind::Primary, move |text, _, cx| {
                                 let raw = text.unwrap_or_default().trim().to_string();
