@@ -33,6 +33,8 @@ pub struct NoticeView {
     saving: bool,
     /// What became of `Metni kopyala`, once pressed.
     text: Option<TextRead>,
+    /// Only the text was asked for: the notice speaks of nothing else.
+    text_only: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -77,6 +79,22 @@ fn subtitle(o: &Outcome, saving: bool, text: Option<&TextRead>) -> String {
     }
 }
 
+/// Puts the text that was read on the clipboard. An empty one leaves the clipboard as it is.
+pub fn copy(text: String, cx: &mut App) -> TextRead {
+    let Some(first_line) = text.lines().find(|l| !l.trim().is_empty()).map(str::to_string) else { return TextRead::Empty };
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    TextRead::Copied { first_line }
+}
+
+/// What the notice says of a picture that could not be read.
+pub fn unread(e: &rf_win::ocr::OcrError) -> TextRead {
+    if matches!(e, rf_win::ocr::OcrError::NoLanguage) {
+        return TextRead::NoLanguage;
+    }
+    log::warn!("snip: {e}");
+    TextRead::Failed
+}
+
 impl NoticeView {
     pub fn new(made: Made, window: &mut Window, _cx: &mut Context<Self>) -> Self {
         NoticeView {
@@ -89,7 +107,8 @@ impl NoticeView {
             started: Instant::now(),
             hovered: false,
             saving: false,
-            text: None,
+            text_only: made.text.is_some(),
+            text: made.text,
             _tasks: Vec::new(),
         }
     }
@@ -163,18 +182,8 @@ impl NoticeView {
         cx.spawn(async move |this, cx| {
             let read = rx.await.unwrap_or_else(|_| Err(rf_win::ocr::OcrError::Failed("the OCR thread ended".into())));
             let answer = match read {
-                Ok(text) if text.is_empty() => TextRead::Empty,
-                Ok(text) => {
-                    let all = text.all();
-                    let first_line = all.lines().next().unwrap_or_default().to_string();
-                    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(all)));
-                    TextRead::Copied { first_line }
-                }
-                Err(rf_win::ocr::OcrError::NoLanguage) => TextRead::NoLanguage,
-                Err(e) => {
-                    log::warn!("snip: {e}");
-                    TextRead::Failed
-                }
+                Ok(text) => cx.update(|cx| copy(text.all(), cx)),
+                Err(e) => unread(&e),
             };
             let _ = this.update(cx, |t, cx| {
                 t.text = Some(answer);
@@ -232,7 +241,7 @@ impl Render for NoticeView {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let headline = plan::headline(&self.outcome);
         let text_line = self.text.as_ref().and_then(text_headline);
-        let good = !matches!(headline, Headline::NotCopied | Headline::Failed) && !matches!(self.text, Some(TextRead::NoLanguage | TextRead::Failed));
+        let good = (self.text_only || !matches!(headline, Headline::NotCopied | Headline::Failed)) && !matches!(self.text, Some(TextRead::NoLanguage | TextRead::Failed));
         let offer = plan::offers_save(&self.outcome) && !self.saving;
         let offer_text = plan::offers_text(&self.outcome, self.text.as_ref()) && !self.saving;
         let mark = if good { L::Check } else { L::X };

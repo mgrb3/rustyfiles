@@ -2424,6 +2424,15 @@ pub fn running() -> Option<Rpc> {
     read_rpc(&data_dir()?).filter(answers)
 }
 
+/// The category and the folder of one link of several, when nobody picked a category for them: its own category and that one's
+/// folder; with `chosen` (a folder picked in the form) that folder; else `usual`, the folder without any category. (A link of
+/// no category, or of one without a folder, took those of the first link: a .pdf was filed under the videos, in their folder.)
+fn place_of_link(store: &crate::hd_categories::Store, url: &str, chosen: Option<&Path>, usual: &Path) -> (Option<String>, PathBuf) {
+    let category = category_of_link(store, url);
+    let dir = chosen.map(Path::to_path_buf).or_else(|| category.and_then(|c| c.folder.clone())).unwrap_or_else(|| usual.to_path_buf());
+    (category.map(|c| c.id.clone()), dir)
+}
+
 /// Parses one or more links (one per line), each optionally followed by ` sha256:<hex>`.
 pub(crate) fn parse_link_lines(text: &str) -> Result<Vec<(String, Option<String>)>, String> {
     let mut out = Vec::new();
@@ -2796,9 +2805,9 @@ fn ask_links(initial: String, dir: PathBuf, category_id: Option<String>, window:
         vec![
             Button::new(crate::t!("İndir"), Kind::Primary, move |_, _, cx| {
                 let Some(view) = form.borrow().as_ref().and_then(gpui::WeakEntity::upgrade) else { return Ok(()) };
-                let (text, eff_dir, chosen_cat, user_picked, has_custom_dir) = view.read_with(cx, |f, cx| {
+                let (text, eff_dir, own_dir, usual_dir, chosen_cat, user_picked) = view.read_with(cx, |f, cx| {
                     let (d, _) = f.effective_dir();
-                    (f.textarea.read(cx).value().to_string(), d, f.selected_cat.clone(), f.user_picked_cat, f.custom_dir.is_some())
+                    (f.textarea.read(cx).value().to_string(), d, f.custom_dir.clone(), f.default_dir.clone(), f.selected_cat.clone(), f.user_picked_cat)
                 });
                 let entries = match parse_link_lines(&text) {
                     Ok(e) => e,
@@ -2818,11 +2827,8 @@ fn ask_links(initial: String, dir: PathBuf, category_id: Option<String>, window:
                     for (u, sha) in entries {
                         let (cat_id, target_dir) = if user_picked {
                             (chosen_cat.clone(), eff_dir.clone())
-                        } else if let Some(c) = category_of_link(&cat_store, &u) {
-                            let d = if has_custom_dir { eff_dir.clone() } else { c.folder.clone().unwrap_or_else(|| eff_dir.clone()) };
-                            (Some(c.id.clone()), d)
                         } else {
-                            (chosen_cat.clone(), eff_dir.clone())
+                            place_of_link(&cat_store, &u, own_dir.as_deref(), &usual_dir)
                         };
                         // Avoid stacking many modal Recycle Bin prompts during bulk multi-line pastes.
                         download_source_with_options(Source::Link(u), sha, cat_id, target_dir, false, false, cx);
@@ -5977,6 +5983,17 @@ mod tests {
         assert_eq!(torrents, [dir.join("Film.torrent")]);
         assert_eq!(links, ["https://example.com/a.zip", "magnet:?xt=urn:btih:abc"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_of_several_links_goes_to_its_own_place() {
+        let mut store = crate::hd_categories::Store::default_seeded();
+        store.categories.iter_mut().find(|c| c.id == "videos").unwrap().folder = Some("V".into());
+        let to = |url: &str, chosen: Option<&str>| super::place_of_link(&store, url, chosen.map(Path::new), Path::new("Down"));
+        assert_eq!(to("https://a.example/film.mkv", None), (Some("videos".into()), "V".into()));
+        assert_eq!(to("https://a.example/pack.zip", None), (Some("archives".into()), "Down".into()), "a category without a folder");
+        assert_eq!(to("https://a.example/data.bin", None), (None, "Down".into()), "no category");
+        assert_eq!(to("https://a.example/film.mkv", Some("Mine")), (Some("videos".into()), "Mine".into()), "the folder picked in the form");
     }
 
     #[test]
