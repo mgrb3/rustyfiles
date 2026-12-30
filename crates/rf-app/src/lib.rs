@@ -51,6 +51,8 @@ mod settings_bundle;
 mod settings_transfer;
 mod donate;
 mod ferry;
+#[cfg(windows)]
+mod picture_texts;
 mod addon_look;
 mod addons;
 mod addons_page;

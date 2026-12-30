@@ -3506,6 +3506,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Bütün PDF'in metnini kopyala", "Copy text of all pages"),
     ("Resimdeki metni seç", "Select text in the picture"),
     ("Metni seçin: kopyalanır", "Select the text to copy it"),
+    ("Resimleri içindeki metinle bul", "Find pictures by the text in them"),
+    ("Resimler, Masaüstü ve İndirilenler klasörlerindeki resimlerin metni arka planda, yalnızca bu bilgisayarda okunur ve aramada bulunur. Bir ekran görüntüsünü içinde yazanla bulabilirsiniz. Kapatınca okunan metinler silinir.", "The text of the pictures in Pictures, Desktop and Downloads is read in the background, only on this PC, and found by the search: a screenshot is found by what it says. Switching this off deletes the texts."),
     ("Aç: {x}", "Open {x}"),
     ("Tek satır olarak kopyala", "Copy as one line"),
     ("Web'de ara", "Search the web"),

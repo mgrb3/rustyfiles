@@ -19504,6 +19504,11 @@ fn search_under(
     // What our own two searches read: "kind:video" as the list of that kind's extensions, so a search by kind
     // works in every folder. Windows' search (step 2) gets the text as typed: it has its own "kind:".
     let own = crate::search_kinds::expand(query);
+    // pictures by the text in them, when that is on (first: it is in memory)
+    #[cfg(windows)]
+    let written = send_index_hits(&crate::picture_texts::find(root, query, max_results), tx, cancel);
+    #[cfg(not(windows))]
+    let written = 0;
     let mut seen: Option<std::collections::HashSet<String>> = None;
     let mut found = 0usize;
     let t_index = std::time::Instant::now();
@@ -19521,7 +19526,7 @@ fn search_under(
         }
         let n = send_index_hits(&paths, tx, cancel);
         log::info!("search: \"{query}\" on every indexed drive: {n} hits in {:?}", t_index.elapsed());
-        return Some(Ok(n));
+        return Some(Ok(n + written));
     }
     // (Windows Search gave up on: the walk keeps saying so)
     let mut windows_silent = false;
@@ -19594,7 +19599,7 @@ fn search_under(
         };
         match r {
             Some(Ok(n)) => {
-                return Some(Ok(n + found));
+                return Some(Ok(n + found + written));
             }
             Some(Err(e)) if seen.is_none() => log::warn!("index search failed, walking instead: {e}"),
             Some(Err(e)) => log::warn!("Windows Search failed: {e}"),
@@ -19602,7 +19607,7 @@ fn search_under(
         }
     }
     if seen.is_some() {
-        return Some(Ok(found));
+        return Some(Ok(found + written));
     }
     // 3. walking the disk
     if !windows_silent {
@@ -19620,7 +19625,7 @@ fn search_under(
         }
         let _ = tx2.unbounded_send(Msg::Hits(es, ps));
     });
-    Some(r.map(|s| s.hits as usize).map_err(|e| e.to_string()))
+    Some(r.map(|s| s.hits as usize + written).map_err(|e| e.to_string()))
 }
 
 /// Runs `f` on a thread of its own and waits for its answer at most `limit`; `None` when it did not come in time (the thread is
