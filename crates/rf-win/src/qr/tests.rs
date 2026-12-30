@@ -270,3 +270,27 @@ fn a_code_seen_from_the_side() {
     let codes = read(&Bgra { width: w as u32, height: h as u32, data });
     assert_eq!(codes.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["seen from the side"]);
 }
+
+/// Codes made by others (Wikipedia's examples of the versions 1, 2, 3, 4, 5 and 10): row by row, one bit for each module, in base64.
+#[test]
+fn codes_made_by_other_programs() {
+    let samples = [
+        (21, "/jP8FFBuort1FdurrsFRB/qv4AAAJ/Xw79J2yorhKZ4zwIBmi/v3MFlguiWN0PAusY8E1Q/jJoA="),
+        (25, "/pm/wU6Qbr+rt0VF26Oi7BVFB/qq/gFfADqnc4JA0ojck+McoDErtbwgLSKr4I9oNcCOyP+AbEf/h+pwQDE7qH/l1hFW66WLBA6R/nqfgA=="),
+        (29, "/gJb/BWkUG6k9rt1RVXbr3kuwW0xB/qqr+AKOAAn593wjVZMSZuyQtPzP5+17LTo93mj/jLatjjimNfUN5sAyCO/iFQiAo1Grbmh/YBGDEf63KtwWlkZukPfndLhBq66vz8Ey4+P4JhcgA=="),
+        (29, "/lGb/BMpUG6JNrt1DoXboWouwWVxB/qqr+AZ6wBiZstDZ1JaxLgiSwNCP4/uCPVusVkkCBHlo5rH2MJX6xlJ5TJ/t6Q6Svd8rvrJ/QBh5G/4/CuwTKsaunZfldIyra6j228FlFCP55jcgA=="),
+        (33, "/heSP8EF4xBur6NLt13utdui2prsEYutB/qqqv4AzhcAG08Chh5ty64Iw+Dvug3G5cj6g99L55iqlv7qQQliYgdViylRrLLhzR3Cs4tTaLITHt4yp5CGZazY0kvWNJtySDfW3gKD+oBTKcU/unPq0EizMduvbt+N1Zoutuntdz8ETRHv/hutyAA="),
+        (57, "/mrQjaavP8FtydrZKJBun0Pd0fPLt0i9Et5vJdunEsP6zZLsFWYLG1FxB/qqqqqqqv4BYXnGgW8AD3YDPl+fsXCj91JHBBtOo2pdgjeJEDAnnjbRJBVlF4P3uCyayLXd0TjNk0joCMwlOQYCQ1FMDW26wsk8JcRvfDojzyslNqrKtqkO85elWgZrgpAUvkGixeWOsGudBUCKzahipni0PI2tvmyxxOgS9Le5ex/KHKEjvYSUQ7af2kPb5mAPw0+/wxk/nGoasYepDqqkzYqkxt+lEW/8Qb7WxPgPG+wiYU/pYlcpii8R+XvWw/h4/GR8qV46lBoO7VEZQjurlkKbxm4twPcN2LuuQZ1q6oUCl8yTbLwrFSJ52IU03fR1t+mtYmSyNjAseYbwmTYWnNLhFAGgLACQbzJFtr6nDUeWPvJZTqgFzdmgJp/Blkkxpmvw7HlNA3JqA6r/fsoQ/YBFrvHDOsX/oTDKgwwrkFJ7NHI/8UupvOPrLp+906LKgyRJTukvCFX7+jkE8N3UTVNl/gjVLP/gVYA="),
+    ];
+    let mut read_as = Vec::new();
+    for (size, code) in samples {
+        let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let bits: Vec<bool> = code.bytes().filter_map(|c| letters.iter().position(|&l| l == c)).flat_map(|v| (0..6).rev().map(move |i| v >> i & 1 == 1)).collect();
+        let grid = Grid { size, dark: bits[..size * size].to_vec() };
+        let codes = read(&drawn(&grid, 4.0, 0.0, 0, 255));
+        assert_eq!(codes.len(), 1, "{size} modules: {:?}", super::decode::text(&grid));
+        read_as.push(codes[0].text.clone());
+    }
+    let big = "VERSION 10 QR CODE, UP TO 174 CHAR AT H LEVEL, WITH 57X57 MODULES AND PLENTY OF ERROR CORRECTION TO GO AROUND.  NOTE THAT THERE ARE ADDITIONAL TRACKING BOXES";
+    assert_eq!(read_as, ["Ver1", "Version 2", "Version 3 QR Code", "http://en.m.wikipedia.org", "Version 4 QR Code, up to 50 char", big]);
+}

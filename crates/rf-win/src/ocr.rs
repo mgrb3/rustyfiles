@@ -202,18 +202,31 @@ pub fn one_line(text: &str) -> String {
     out
 }
 
+/// Up to how many pixels a picture is an area of the screen and not a whole one.
+const AREA_PIXELS: u32 = 1_000_000;
+
 /// Everything there is to read on a part of the screen: its text, with only the engine of the language `only` when one is given, and
 /// its QR codes, each as a word of its own where it stands.
 pub fn read_screen(img: &Bgra, only: Option<&str>) -> Result<Text, OcrError> {
-    // (side by side: a whole screen takes the codes a tenth of a second, and nearly always there is none)
-    let (read, codes) = std::thread::scope(|s| {
-        let codes = s.spawn(|| crate::qr::read(img));
-        (recognize_in(img, only), codes.join().unwrap_or_default())
-    });
-    if codes.is_empty() {
-        return read;
-    }
-    // (the engine makes words of the codes' squares: read again without them)
+    // The engine makes words of the codes' squares, so it reads the picture without them. In an area the codes are looked for first:
+    // that takes some ten milliseconds. In a whole screen it takes a tenth of a second for what is nearly never there: side by side,
+    // and read again when there is one.
+    let codes = if img.width * img.height <= AREA_PIXELS {
+        let codes = crate::qr::read(img);
+        if codes.is_empty() {
+            return recognize_in(img, only);
+        }
+        codes
+    } else {
+        let (read, codes) = std::thread::scope(|s| {
+            let codes = s.spawn(|| crate::qr::read(img));
+            (recognize_in(img, only), codes.join().unwrap_or_default())
+        });
+        if codes.is_empty() {
+            return read;
+        }
+        codes
+    };
     let mut rest = img.clone();
     let ground: [u8; 4] = img.data.get(..4).and_then(|p| p.try_into().ok()).unwrap_or([255; 4]);
     for c in &codes {
