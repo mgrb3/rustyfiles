@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use gpui::*;
 use rf_core::desktop::geom::Rect;
+use rf_ui::FluentBuilder as _;
 use rf_win::snip::geom::{self, Pt};
 use rf_win::snip::model::{self, Outcome};
 
@@ -45,6 +46,11 @@ impl OverlayView {
         geom::to_screen(&m, (f32::from(pos.x), f32::from(pos.y)))
     }
 
+    /// Whether the words of an area are being picked: the pointer then picks, and the model hears nothing.
+    fn picking(&self, cx: &App) -> bool {
+        self.state.read(cx).pick.is_some()
+    }
+
     fn moved(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
         if self.pointer != Some(pos) {
             self.pointer = Some(pos);
@@ -56,16 +62,27 @@ impl OverlayView {
         }
         self.last = Some(p);
         self.state.update(cx, |s, cx| {
-            s.model.pointer_moved(p);
-            cx.notify();
+            let changed = match &mut s.pick {
+                Some(pick) => pick.moved(p),
+                None => {
+                    s.model.pointer_moved(p);
+                    true
+                }
+            };
+            if changed {
+                cx.notify();
+            }
         });
     }
 
-    fn pressed(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    fn pressed(&mut self, pos: Point<Pixels>, clicks: usize, cx: &mut Context<Self>) {
         let p = self.to_screen(pos, cx);
         self.last = Some(p);
         self.state.update(cx, |s, cx| {
-            s.model.press(p);
+            match &mut s.pick {
+                Some(pick) => pick.press(p, clicks),
+                None => s.model.press(p),
+            }
             cx.notify();
         });
     }
@@ -74,7 +91,13 @@ impl OverlayView {
         let p = self.to_screen(pos, cx);
         self.last = Some(p);
         let outcome = self.state.update(cx, |s, cx| {
-            let o = s.model.release(p);
+            let o = match &mut s.pick {
+                Some(pick) => {
+                    pick.release();
+                    Outcome::Pending
+                }
+                None => s.model.release(p),
+            };
             cx.notify();
             o
         });
@@ -105,8 +128,10 @@ impl Render for OverlayView {
         let (w, h) = (f32::from(size.width), f32::from(size.height));
         let (m, target, limit, mode) = {
             let st = self.state.read(cx);
-            (st.model.monitors()[self.ix], st.model.highlight(), st.model.limit(), st.model.mode())
+            let target = st.pick.as_ref().map(|p| p.area).or_else(|| st.model.highlight());
+            (st.model.monitors()[self.ix], target, st.model.limit(), st.model.mode())
         };
+        let picking = self.picking(cx);
         let hole = target.map(|r| geom::to_local(&m, r));
         let dim: Hsla = hsla(0.0, 0.0, 0.0, DIM);
 
@@ -117,7 +142,8 @@ impl Render for OverlayView {
             .size_full()
             .overflow_hidden()
             .bg(black())
-            .cursor_crosshair()
+            .when(picking, |d| d.cursor_text())
+            .when(!picking, |d| d.cursor_crosshair())
             .child(img(self.image.clone()).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
         for (x, y, sw, sh) in plan::dim_strips(w, h, hole) {
             root = root.child(div().absolute().left(px(x)).top(px(y)).w(px(sw)).h(px(sh)).bg(dim));
@@ -125,9 +151,17 @@ impl Render for OverlayView {
         if let Some((x, y, hw, hh)) = hole.and_then(|r| plan::clip_to(r, w, h)) {
             // the outline: thicker in the window mode (it points at a thing) than around a region
             let outline = div().absolute().left(px(x)).top(px(y)).w(px(hw)).h(px(hh)).border_color(accent());
-            root = root.child(if mode == model::Mode::Window { outline.border_4() } else { outline.border_1() });
+            root = root.child(if mode == model::Mode::Window && !picking { outline.border_4() } else { outline.border_1() });
         }
-        if let Some(r) = target {
+        if let Some(pick) = &self.state.read(cx).pick {
+            // the words that were read, lightly, and over them the picked ones
+            for (boxes, strength) in [(pick.words(), 0.14), (pick.marks(), 0.42)] {
+                let fill = accent().opacity(strength);
+                let here = boxes.into_iter().filter_map(|r| plan::clip_to(geom::to_local(&m, r), w, h));
+                root = root.children(here.map(|(x, y, bw, bh)| div().absolute().left(px(x)).top(px(y)).w(px(bw)).h(px(bh)).rounded(px(2.)).bg(fill)));
+            }
+        }
+        if let Some(r) = target.filter(|_| !picking) {
             // the label goes to the overlay that holds its corner
             let text = plan::size_text(r.width(), r.height());
             let lw = (plan::label_width(text.chars().count()) * m.scale).round() as i32;
@@ -153,7 +187,7 @@ impl Render for OverlayView {
                 );
             }
         }
-        if let Some(at) = self.pointer {
+        if let Some(at) = self.pointer.filter(|_| !picking) {
             root = root.children(cross_at(at));
         }
         root.on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.moved(ev.position, cx)))
@@ -165,7 +199,7 @@ impl Render for OverlayView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    this.pressed(ev.position, cx);
+                    this.pressed(ev.position, ev.click_count, cx);
                 }),
             )
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, _, cx| this.cancelled(cx)))
