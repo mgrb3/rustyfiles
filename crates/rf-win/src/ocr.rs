@@ -370,34 +370,45 @@ const MOST_STARTS: usize = 12;
 /// letters are on the picture and no word covers them: there the start is read again by itself. What comes out is taken only when it
 /// is the word that was read with more letters of its script before it, at several sizes (an icon beside the text is not a letter).
 fn read_dropped_starts(engines: &[OcrEngine], img: &Bgra, text: &mut Text) {
-    let mut left = MOST_STARTS;
-    for l in 0..text.lines.len() {
-        let Some(first) = text.lines[l].first().cloned().filter(|w| reading::is_right_to_left(&w.text)) else { continue };
-        let Some(end) = dropped_start(img, text, &first) else { continue };
-        if left == 0 {
-            return;
-        }
-        left -= 1;
-        let pad = first.h * 0.25;
-        let Some(strip) = part_of(img, first.x - 2.0, first.y - pad, end + 2.0, first.y + first.h + pad) else { continue };
-        let Some((strip, ..)) = framed(&strip) else { continue };
-        let engines: Vec<OcrEngine> = engines.iter().filter(|e| reading::right_to_left(&tag_of(e))).cloned().collect();
-        let Ok(again) = short_readings(&engines, &strip) else { continue };
-        let again: Vec<Text> = again.into_iter().flat_map(|(t, _)| t).collect();
-        if let Some(again) = reading::start_read_again(&first.text, &again) {
-            // the new words share the place from the old one's left edge to the end of the letters, by their widths, from the right
-            let whole = end - first.x;
-            let widths: f32 = again.lines[0].iter().map(|w| w.w).sum();
-            let mut right = end;
-            let new = again.lines[0].iter().map(|w| {
-                let wide = whole * w.w / widths.max(1.0);
-                right -= wide;
-                Word { text: w.text.clone(), x: right, w: wide, ..first }
-            });
-            let new: Vec<Word> = new.collect();
-            text.lines[l].splice(..1, new);
+    let engines: Vec<OcrEngine> = engines.iter().filter(|e| reading::right_to_left(&tag_of(e))).cloned().collect();
+    let mut starts = Vec::new();
+    for (l, line) in text.lines.iter().enumerate() {
+        let Some(first) = line.first().filter(|w| reading::is_right_to_left(&w.text)) else { continue };
+        let Some(end) = dropped_start(img, text, first) else { continue };
+        starts.push((l, first.clone(), end));
+    }
+    starts.truncate(MOST_STARTS);
+    // (a few lines at a time: each is read many times)
+    for some in starts.chunks(4) {
+        let new: Vec<(usize, Option<Vec<Word>>)> = std::thread::scope(|s| {
+            let all: Vec<_> = some.iter().map(|(l, first, end)| (*l, s.spawn(|| start_again(&engines, img, first, *end)))).collect();
+            all.into_iter().map(|(l, t)| (l, t.join().unwrap_or(None))).collect()
+        });
+        for (l, words) in new {
+            if let Some(words) = words {
+                text.lines[l].splice(..1, words);
+            }
         }
     }
+}
+
+/// The start of a line read again, from the left edge of its `first` word to the `end` of the letters.
+fn start_again(engines: &[OcrEngine], img: &Bgra, first: &Word, end: f32) -> Option<Vec<Word>> {
+    let pad = first.h * 0.25;
+    let strip = part_of(img, first.x - 2.0, first.y - pad, end + 2.0, first.y + first.h + pad)?;
+    let (strip, ..) = framed(&strip)?;
+    let again: Vec<Text> = short_readings(engines, &strip).ok()?.into_iter().flat_map(|(t, _)| t).collect();
+    let again = reading::start_read_again(&first.text, &again)?;
+    // the new words share the place from the old one's left edge to the end of the letters, by their widths, from the right
+    let whole = end - first.x;
+    let widths: f32 = again.lines[0].iter().map(|w| w.w).sum();
+    let mut right = end;
+    let words = again.lines[0].iter().map(|w| {
+        let wide = whole * w.w / widths.max(1.0);
+        right -= wide;
+        Word { text: w.text.clone(), x: right, w: wide, ..*first }
+    });
+    Some(words.collect())
 }
 
 /// How far to the right the letters go on beyond a line's `first` word without a word on them, when that is more than the edge of a
@@ -442,18 +453,16 @@ fn pick_best(readings: Vec<(Text, bool)>) -> Text {
 /// The picture read by every engine at every scale, times `by`: for each engine its readings, and whether its language is a Latin one.
 fn read_each(engines: &[OcrEngine], img: &Bgra, by: f32) -> Result<Vec<(Vec<Text>, bool)>, OcrError> {
     let max_side = OcrEngine::MaxImageDimension().unwrap_or(2600);
+    // Every size and every language at the same time: one after another a small area took more than a second.
+    let answers: Vec<Vec<Result<Text, OcrError>>> = std::thread::scope(|s| {
+        let sizes: Vec<_> = read_scales(img.width, img.height, max_side).into_iter().map(|scale| s.spawn(move || read_at(engines, img, scale * by))).collect();
+        sizes.into_iter().map(|t| t.join().unwrap_or_else(|_| vec![Err(OcrError::Failed("a reading thread ended".into()))])).collect()
+    });
     let mut each: Vec<(Vec<Text>, bool)> = engines.iter().map(|e| (Vec::new(), reading::latin_language(&tag_of(e)))).collect();
     let mut failed = None;
-    for scale in read_scales(img.width, img.height, max_side) {
-        let scale = scale * by;
-        let pixels = prepared(img, scale).ok_or_else(|| OcrError::Failed("the picture could not be resized".into()))?;
-        let writer = DataWriter::new()?;
-        writer.WriteBytes(&pixels.data)?;
-        let buffer = writer.DetachBuffer()?;
-        let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, pixels.width as i32, pixels.height as i32)?;
-        drop(pixels);
-        for (engine, (readings, _)) in engines.iter().zip(&mut each) {
-            match read_with(engine, &bitmap, scale) {
+    for size in answers {
+        for (answer, (readings, _)) in size.into_iter().zip(&mut each) {
+            match answer {
                 Ok(t) => readings.push(t),
                 Err(e) => {
                     log::warn!("{e}");
@@ -464,6 +473,37 @@ fn read_each(engines: &[OcrEngine], img: &Bgra, by: f32) -> Result<Vec<(Vec<Text
     }
     // (one language that fails does not take the others' readings away)
     if each.iter().all(|(t, _)| t.is_empty()) { Err(failed.unwrap_or(OcrError::NoLanguage)) } else { Ok(each) }
+}
+
+/// The picture read at one size by every engine, in their order.
+fn read_at(engines: &[OcrEngine], img: &Bgra, scale: f32) -> Vec<Result<Text, OcrError>> {
+    ensure_apartment();
+    let bitmap = (|| {
+        let pixels = prepared(img, scale).ok_or_else(|| OcrError::Failed("the picture could not be resized".into()))?;
+        let writer = DataWriter::new()?;
+        writer.WriteBytes(&pixels.data)?;
+        let buffer = writer.DetachBuffer()?;
+        Ok(SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, pixels.width as i32, pixels.height as i32)?)
+    })();
+    let bitmap = match bitmap {
+        Ok(b) => b,
+        Err(e) => return vec![Err(e)],
+    };
+    std::thread::scope(|s| {
+        let all: Vec<_> = engines
+            .iter()
+            .map(|engine| {
+                let bitmap = &bitmap;
+                s.spawn(move || {
+                    ensure_apartment();
+                    // (an engine of its own: one engine that reads two pictures at the same time reads both worse)
+                    let own = OcrEngine::TryCreateFromLanguage(&engine.RecognizerLanguage()?)?;
+                    read_with(&own, bitmap, scale)
+                })
+            })
+            .collect();
+        all.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(OcrError::Failed("a reading thread ended".into())))).collect()
+    })
 }
 
 /// The tag of an engine's language.

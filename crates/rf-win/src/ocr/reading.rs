@@ -92,9 +92,10 @@ pub(super) fn latin_language(tag: &str) -> bool {
 pub(super) fn best(readings: Vec<(Text, bool)>) -> Option<Text> {
     let mut best: Option<(f32, usize, Text)> = None;
     for (t, latin) in readings {
-        // (only Latin letters: the engine of a Latin language reads them with fewer mistakes than the Arabic one does beside its own)
+        // (only Latin letters: the engine of a Latin language reads them with fewer mistakes than the Arabic one does beside its own, which also puts
+        // the dots and dashes on the wrong side of the words)
         let plain = t.words().flat_map(|(_, w)| w.text.chars()).filter_map(script).all(|s| s == Script::Latin);
-        let (s, own) = (score(&t) * if latin || !plain { 1.0 } else { 0.85 }, own_letters(&t));
+        let (s, own) = (score(&t) * if latin || !plain { 1.0 } else { 0.6 }, own_letters(&t));
         let better = match &best {
             None => true,
             Some((bs, bo, _)) => s > bs * 1.04 || (s >= bs * 0.96 && own > *bo),
@@ -182,8 +183,9 @@ fn around(line: &[Word]) -> (f32, f32, f32, f32) {
     line.iter().fold((f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY), |b, w| (b.0.min(w.x), b.1.min(w.y), b.2.max(w.x + w.w), b.3.max(w.y + w.h)))
 }
 
-/// Joins the pieces of a line with Arabic, Hebrew or Persian in it that the engine gave as lines of their own, left piece first: they
-/// came out in the wrong order. Pieces of one line stand level and closer than two columns do.
+/// Joins the pieces of a line that the engine gave as lines of their own: those of one with Arabic, Hebrew or Persian in it came out in
+/// the wrong order, and an English one was broken in two after a dot ("Ph.D." and "- U.S.A."). Pieces of one line stand level and
+/// closer than two columns do.
 pub(super) fn joined(lines: Vec<Vec<Word>>) -> Vec<Vec<Word>> {
     let before = lines.len();
     let mut out: Vec<Vec<Word>> = Vec::new();
@@ -193,10 +195,15 @@ pub(super) fn joined(lines: Vec<Vec<Word>>) -> Vec<Vec<Word>> {
             let a = around(o);
             let low = (a.3 - a.1).min(b.3 - b.1);
             let gap = (a.0 - b.2).max(b.0 - a.2);
-            a.3.min(b.3) - a.1.max(b.1) > 0.6 * low && gap < 1.2 * low && o.iter().chain(&line).any(|w| dir(w) == Dir::Rtl)
+            let most = if o.iter().chain(&line).any(|w| dir(w) == Dir::Rtl) { 1.2 } else { 0.7 };
+            a.3.min(b.3) - a.1.max(b.1) > 0.6 * low && gap < most * low
         };
         match out.iter().position(mine) {
-            Some(i) => out[i].extend(line),
+            Some(i) => {
+                out[i].extend(line);
+                // (from left to right, as the engine gives a whole line)
+                out[i].sort_by(|a, b| a.x.total_cmp(&b.x));
+            }
             None => out.push(line),
         }
     }
@@ -283,8 +290,8 @@ pub(super) fn sign_at_its_end(word: String) -> String {
 
 /// Two mistakes the engines always make with O and 0: the button "OK" and the start of an error's number.
 pub(super) fn known_mistake(word: String) -> String {
-    if word == "0K" {
-        return "OK".into();
+    if let Some(end) = word.strip_prefix("0K").or(word.strip_prefix("0k")).filter(|end| !end.contains(char::is_alphanumeric)) {
+        return format!("{}{end}", if word.starts_with("0K") { "OK" } else { "ok" });
     }
     let Some(number) = ["Ox", "ox", "0x"].iter().find_map(|p| word.strip_prefix(p)) else { return word };
     let digits = number.replace('O', "0");
@@ -455,6 +462,7 @@ mod tests {
     #[test]
     fn the_two_mistakes_with_an_o() {
         let fix = |s: &str| known_mistake(s.to_string());
+        assert_eq!([fix("0k."), fix("0K,"), fix("0Km"), fix("10K")], ["ok.", "OK,", "0Km", "10K"]);
         assert_eq!([fix("0K"), fix("Ox80070005:"), fix("Ox8OO7OOO5")], ["OK", "0x80070005:", "0x80070005"]);
         for same in ["OK", "0", "10K", "Oxford", "Ox", "Oxbeefy", "ox12", "0x80070005"] {
             assert_eq!(fix(same), same);
@@ -473,10 +481,14 @@ mod tests {
         // the middle piece last
         let three = vec![vec![at("جديد", 10.0, 0.0)], vec![at("انتهت", 100.0, 0.0)], vec![at("من", 55.0, 0.0)]];
         assert_eq!(joined(three).len(), 1);
-        // two columns, two lines, and a line of another script stay
+        // an English line broken after a dot
+        let one = joined(vec![vec![at("-", 57.0, 0.0), at("U.S.A.", 100.0, 0.0)], vec![at("Ph.D.", 10.0, 0.0)]]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0][0].text, "Ph.D.");
+        // two columns and two lines stay
         assert_eq!(joined(vec![vec![at("جديد", 10.0, 0.0)], vec![at("انتهت", 145.0, 0.0)]]).len(), 2);
         assert_eq!(joined(vec![vec![at("جديد", 10.0, 0.0)], vec![at("انتهت", 10.0, 15.0)]]).len(), 2);
-        assert_eq!(joined(vec![vec![at("Name", 10.0, 0.0)], vec![at("Size", 55.0, 0.0)]]).len(), 2);
+        assert_eq!(joined(vec![vec![at("Name", 10.0, 0.0)], vec![at("Size", 62.0, 0.0)]]).len(), 2);
     }
 
     #[test]
