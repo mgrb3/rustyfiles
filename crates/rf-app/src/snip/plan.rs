@@ -171,6 +171,8 @@ pub enum TextRead {
     Copied { first_line: String },
     /// The engine found no text in the picture.
     Empty,
+    /// It was read, and another program kept the clipboard to itself.
+    NotCopied,
     /// Windows has no OCR language here.
     NoLanguage,
     Failed,
@@ -179,7 +181,7 @@ pub enum TextRead {
 /// Whether the notice offers `Metni kopyala`: there is a picture, and its text has not been read yet (or reading it failed and may be
 /// tried again).
 pub fn offers_text(o: &Outcome, text: Option<&TextRead>) -> bool {
-    o.has_png && text.is_none_or(|t| *t == TextRead::Failed)
+    o.has_png && text.is_none_or(|t| matches!(t, TextRead::Failed | TextRead::NotCopied))
 }
 
 /// Whether the notice goes away now. It stays while the pointer is on it and while a save is going on.

@@ -9,6 +9,9 @@ use rf_win::snip::geom::Pt;
 /// How far from a word a click still means it, in heights of that word.
 const NEAR: f32 = 0.6;
 
+/// How far from the area (px) a press ends the picking.
+const AWAY: i32 = 32;
+
 #[derive(Clone, Debug)]
 pub struct Pick {
     /// Which reading this is: an answer that comes after another area was drawn is not this one's.
@@ -18,13 +21,15 @@ pub struct Pick {
     text: Option<Text>,
     /// The first and the last word picked, either way round.
     picked: Option<(At, At)>,
+    /// What was picked when the button came up the last time.
+    before: Option<(At, At)>,
     /// The word the drag began at.
     from: Option<At>,
 }
 
 impl Pick {
     pub fn new(id: u64, area: Rect) -> Pick {
-        Pick { id, area, text: None, picked: None, from: None }
+        Pick { id, area, text: None, picked: None, before: None, from: None }
     }
 
     pub fn set_text(&mut self, text: Text) {
@@ -81,8 +86,16 @@ impl Pick {
         std::mem::replace(&mut self.picked, new) != new
     }
 
-    pub fn release(&mut self) {
+    /// The button came up. Whether words are picked now that were not when it went down.
+    pub fn release(&mut self) -> bool {
         self.from = None;
+        std::mem::replace(&mut self.before, self.picked) != self.picked
+    }
+
+    /// Whether `p` is well beside the area. (Close to its edge a press may be the start of a drag over its words.)
+    pub fn is_away(&self, p: Pt) -> bool {
+        let a = &self.area;
+        p.0 < a.left - AWAY || p.0 >= a.right + AWAY || p.1 < a.top - AWAY || p.1 >= a.bottom + AWAY
     }
 
     pub fn pick_all(&mut self) {
@@ -222,6 +235,25 @@ mod tests {
         assert_eq!(p.marks(), [Rect::new(299, 239, 341, 253), Rect::new(209, 239, 251, 253)]);
         p.pick_all();
         assert_eq!(p.marks()[0], Rect::new(109, 209, 241, 223), "words side by side have one mark");
+    }
+
+    #[test]
+    fn the_button_coming_up_tells_whether_other_words_are_picked() {
+        let mut p = pick();
+        p.press((175, 215), 1);
+        assert!(p.release());
+        p.press((175, 215), 1);
+        assert!(!p.release(), "the same word: it is on the clipboard");
+        p.press((390, 295), 1);
+        assert!(p.release(), "let go: all of the text again");
+        assert!(!p.release());
+    }
+
+    #[test]
+    fn a_press_well_beside_the_area_is_away() {
+        let p = Pick::new(1, Rect::new(100, 200, 400, 300));
+        assert!(!p.is_away((100, 200)) && !p.is_away((80, 190)) && !p.is_away((431, 331)));
+        assert!(p.is_away((60, 250)) && p.is_away((432, 250)) && p.is_away((200, 160)) && p.is_away((200, 332)));
     }
 
     #[test]

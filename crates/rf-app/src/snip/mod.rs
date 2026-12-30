@@ -61,6 +61,7 @@ use rf_win::snip::capture::Captured;
 use rf_win::snip::escape::{EscapeGrab, WordKey};
 use rf_win::snip::geom::Monitor;
 use rf_win::snip::model::Model;
+use rf_win::snip::pointer::Pointer;
 
 use crate::settings::Settings;
 use crate::t;
@@ -93,6 +94,8 @@ pub struct State {
     pub text: bool,
     /// The area whose words are being picked.
     pub pick: Option<pick::Pick>,
+    /// The last text of [`State::pick`] that was put on the clipboard, and what came of it (`None` while it is on its way).
+    pub copied: Option<(String, Option<plan::TextRead>)>,
 }
 
 /// The overlay that is up.
@@ -398,7 +401,8 @@ fn begin(captured: Captured, text: bool, cx: &mut App) {
     let held_by = Some(rf_win::snip::place::foreground()).filter(|&w| w != 0 && !rf_win::snip::place::is_ours(w) && rf_win::switcher::pointer_is_held());
     let pointer = rf_win::snip::place::cursor();
     let on = plan::toolbar_monitor(pointer, &monitors);
-    let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), sources: sources.clone(), text, pick: None });
+    let state = cx.new(|_| State { model: Model::new(monitors.clone(), windows), sources: sources.clone(), text, pick: None, copied: None });
+    rf_win::snip::pointer::set(Pointer::Cross);
 
     let mut overlays = Vec::new();
     let mut placed: Vec<(isize, Rect)> = Vec::new();
@@ -615,9 +619,11 @@ fn read_words(region: Rect, cx: &mut App) {
     let id = ID.fetch_add(1, Ordering::Relaxed);
     let sources = state.update(cx, |s, cx| {
         s.pick = Some(pick::Pick::new(id, region));
+        s.copied = None;
         cx.notify();
         s.sources.clone()
     });
+    rf_win::snip::pointer::set(Pointer::Busy);
     place_toolbar(Some(region), cx);
     let (tx, rx) = futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new().name("rf-snip-ocr".into()).spawn(move || {
@@ -647,12 +653,12 @@ fn read_words(region: Rect, cx: &mut App) {
                         }
                         cx.notify();
                     });
+                    rf_win::snip::pointer::set(Pointer::Text);
+                    // (all of it at once: whoever wants no more than the text is done here)
+                    copy_picked(cx);
                 }
                 // one word: there is nothing to pick; none: the notice says so
-                Ok(text) => {
-                    let said = notice::copy(text.all(), cx);
-                    end_with(finish::Made { text: Some(said), ..made }, region, cx);
-                }
+                Ok(text) => copy_and_end(text.all(), made, region, cx),
                 Err(e) => end_with(finish::Made { text: Some(notice::unread(&e)), ..made }, region, cx),
             }
         });
@@ -668,16 +674,70 @@ fn end_with(made: finish::Made, region: Rect, cx: &mut App) {
     open_notice(made, plan::notice_monitor(&region, &monitors), &monitors, cx);
 }
 
-/// The picked words (all of them when none is picked) go to the clipboard, and the overlay goes away. Nothing while the area is read.
+/// The picked words (all of them when none is picked) go to the clipboard, and the overlay stays for other ones.
+pub fn copy_picked(cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let Some(text) = state.read(cx).pick.as_ref().and_then(pick::Pick::wanted) else { return };
+    // (there already, or on its way; one that another program kept out is tried again)
+    if state.read(cx).copied.as_ref().is_some_and(|(t, said)| *t == text && *said != Some(plan::TextRead::NotCopied)) {
+        return;
+    }
+    state.update(cx, |s, cx| {
+        s.copied = Some((text.clone(), None));
+        cx.notify();
+    });
+    let state = state.downgrade();
+    work_begin();
+    cx.spawn(async move |cx| {
+        let said = notice::copy(text.clone()).await;
+        cx.update(|cx| {
+            if let Some(state) = state.upgrade() {
+                state.update(cx, |s, cx| {
+                    if let Some((_, answer)) = s.copied.as_mut().filter(|(t, _)| *t == text) {
+                        *answer = Some(said);
+                        cx.notify();
+                    }
+                });
+            }
+            work_end(cx);
+        });
+    })
+    .detach();
+}
+
+/// The picking is over: the overlay goes away and the notice says what is on the clipboard. Nothing while the area is read.
 pub fn copy_words(cx: &mut App) {
-    let Some((text, area)) = cx.try_global::<Session>().and_then(|s| s.state.read(cx).pick.as_ref()).and_then(|p| Some((p.wanted()?, p.area))) else { return };
-    let said = notice::copy(text, cx);
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.clone()) else { return };
+    let Some((text, area)) = state.read(cx).pick.as_ref().and_then(|p| Some((p.wanted()?, p.area))) else { return };
     let size = (area.width() as u32, area.height() as u32);
     let outcome = plan::Outcome { size: Some(size), copied: Err("only the text was wanted".into()), saved: None, has_png: false };
     if cx.try_global::<Settings>().is_some_and(|s| s.snip_sound) {
         rf_win::sound::shutter();
     }
-    end_with(finish::Made { outcome, png: None, text: Some(said) }, area, cx);
+    let made = finish::Made { outcome, png: None, text: None };
+    // (it is there already, unless another program kept the clipboard to itself)
+    let there = state.read(cx).copied.as_ref().filter(|(t, _)| *t == text).and_then(|(_, said)| said.clone()).filter(|said| matches!(said, plan::TextRead::Copied { .. }));
+    match there {
+        Some(said) => end_with(finish::Made { text: Some(said), ..made }, area, cx),
+        None => copy_and_end(text, made, area, cx),
+    }
+}
+
+/// Puts `text` on the clipboard, then the overlay goes away and the notice says what came of it.
+fn copy_and_end(text: String, made: finish::Made, region: Rect, cx: &mut App) {
+    let Some(state) = cx.try_global::<Session>().map(|s| s.state.downgrade()) else { return };
+    work_begin();
+    cx.spawn(async move |cx| {
+        let said = notice::copy(text).await;
+        cx.update(|cx| {
+            // (the overlay may be gone by now, or be another one's)
+            if state.upgrade().is_some_and(|s| cx.try_global::<Session>().is_some_and(|now| now.state == s)) {
+                end_with(finish::Made { text: Some(said), ..made }, region, cx);
+            }
+            work_end(cx);
+        });
+    })
+    .detach();
 }
 
 /// Ctrl+A.
@@ -689,6 +749,7 @@ fn pick_all(cx: &mut App) {
         }
         cx.notify();
     });
+    copy_picked(cx);
 }
 
 /// Back from the words to drawing an area.
@@ -697,8 +758,10 @@ pub fn draw_again(cx: &mut App) {
     rf_win::snip::escape::watch_words(false);
     state.update(cx, |s, cx| {
         s.pick = None;
+        s.copied = None;
         cx.notify();
     });
+    rf_win::snip::pointer::set(Pointer::Cross);
     place_toolbar(None, cx);
 }
 

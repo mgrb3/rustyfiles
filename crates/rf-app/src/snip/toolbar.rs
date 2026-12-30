@@ -11,6 +11,7 @@ use rf_ui::{FluentBuilder as _, h_flex};
 use rf_win::snip::model::Mode;
 
 use super::State;
+use super::plan::TextRead;
 use crate::dock::look::Palette;
 use crate::dock::panel_parts::Look;
 use crate::glass_watch::{self, PopupGlass};
@@ -75,9 +76,8 @@ impl ToolbarView {
 
 impl ToolbarView {
     /// The bar while the words of an area are picked: what to do, copying, another area, closing.
-    fn words_bar(&self, bar: Stateful<Div>, look: &Look, reading: bool, picked: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn words_bar(&self, bar: Stateful<Div>, look: &Look, reading: bool, hint: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
-        let hint = if reading { t!("Metin okunuyor…") } else { t!("İstediğiniz kelimeleri seçin") };
         let round = |id: &'static str, icon: L, says: &'static str| {
             h_flex()
                 .id(id)
@@ -106,8 +106,8 @@ impl ToolbarView {
                         .cursor_pointer()
                         .bg(look.accent)
                         .text_color(look.on_accent)
-                        .child(Icon::new(L::Copy).size(icon::MD))
-                        .child(if picked { t!("Seçilenleri kopyala") } else { t!("Tüm metni kopyala") })
+                        .child(Icon::new(L::Check).size(icon::MD))
+                        .child(t!("Bitti"))
                         .on_click(cx.listener(|_, _, _, cx| cx.defer(super::copy_words))),
                 )
             })
@@ -125,7 +125,14 @@ impl Render for ToolbarView {
         let (hover, pressed) = (look.pal.hover_fill().hsla(), look.pal.pressed_fill().hsla());
         let mut bar = h_flex().id("snip-toolbar").size_full().font_family(super::ui_font(cx)).bg(fill).px(px(8.)).gap(px(4.)).items_center().text_color(look.pal.text().hsla()).text_size(px(13.));
         if let Some((reading, picked)) = self.state.read(cx).pick.as_ref().map(|p| (p.reading(), p.has_picked())) {
-            return self.words_bar(bar, &look, reading, picked, cx);
+            let hint = match self.state.read(cx).copied.as_ref().map(|(_, said)| said) {
+                _ if reading => t!("Metin okunuyor…"),
+                Some(Some(TextRead::NotCopied)) => t!("Metin kopyalanamadı"),
+                Some(Some(_)) if picked => t!("Seçilen kelimeler kopyalandı"),
+                Some(Some(_)) => t!("Metnin tümü kopyalandı. Yalnızca bir bölümü için kelimeleri seçin"),
+                _ => t!("İstediğiniz kelimeleri seçin"),
+            };
+            return self.words_bar(bar, &look, reading, hint, cx);
         }
         for (i, (mode, icon, label)) in modes().into_iter().enumerate() {
             let on = mode == current;
