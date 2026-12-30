@@ -852,7 +852,7 @@ impl DownloadsView {
                     last_limits = Some(std::time::Instant::now());
                 }
                 let watched = this.update(cx, |v, _| (v.queue_power != QueuePower::Off).then(|| v.queue_watch.ran.clone())).ok().flatten();
-                let (rpc, live, trk_data, limits_new, failed) = cx
+                let (rpc, live, trk_data, limits_new, look_new, failed) = cx
                     .background_executor()
                     .spawn(async move {
                         let (r, l) = fetch(&rpc, allow_autostart, &expanded);
@@ -863,12 +863,14 @@ impl DownloadsView {
                         let limits_new = limits_due && crate::hyperdownload::look_at_limits(r.as_ref());
                         // (hyperdownload's own window may have changed them)
                         crate::hd_categories::look_again();
+                        // (and the look both windows share: this one kept the old colours until it was opened again)
+                        let look_new = limits_due && crate::hd_look::look_again();
                         let ended = watched.zip(l.as_deref()).map(|(ran, live)| QueueWatch { ran }.left(live)).unwrap_or_default();
                         let is_error = |gid: &String| {
                             r.as_ref().and_then(|r| r.call("aria2.tellStatus", vec![json!(gid)]).ok()).is_some_and(|s| s.get("status").and_then(Value::as_str) == Some("error"))
                         };
                         let failed: std::collections::HashSet<String> = ended.into_iter().filter(is_error).collect();
-                        (r, l, trk, limits_new, failed)
+                        (r, l, trk, limits_new, look_new, failed)
                     })
                     .await;
                 let reload = this.update(cx, |v, cx| {
@@ -876,6 +878,9 @@ impl DownloadsView {
                     v.rpc = rpc;
                     if limits_new {
                         cx.notify();
+                    }
+                    if look_new {
+                        cx.refresh_windows();
                     }
                     // Prune stale GIDs from selection/expanded sets only when we have a live snapshot.
                     if let Some(rows) = live.as_ref() {
