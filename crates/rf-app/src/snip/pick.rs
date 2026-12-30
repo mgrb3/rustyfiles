@@ -157,7 +157,7 @@ mod tests {
     use super::*;
 
     fn word(text: &str, x: f32, y: f32) -> Word {
-        Word { text: text.into(), x, y, w: 40.0, h: 12.0 }
+        Word { text: text.into(), x, y, w: 40.0, h: 12.0, doubt: false }
     }
 
     /// Two lines in an area at (100, 200): "one two three" and an Arabic one with a name in it, which is read from the right.
@@ -168,7 +168,7 @@ mod tests {
             vec![word("one", 10.0, 10.0), word("two", 55.0, 10.0), word("three", 100.0, 10.0)],
             vec![word("افتح", 200.0, 40.0), word("Visual", 110.0, 40.0), word("Studio", 155.0, 40.0), word("الآن", 65.0, 40.0)],
         ];
-        p.set_text(Text { lines, spaced: true });
+        p.set_text(Text { lines, spaced: true, ..Text::default() });
         p
     }
 
