@@ -38,6 +38,35 @@ struct Store {
 
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 
+/// How far a pass is, for the interface: it must not wait for the store, which is held while the file is read or written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+    /// A pass has pictures to read.
+    pub reading: bool,
+    /// The pictures whose text is known, and how many there are.
+    pub known: usize,
+    pub pictures: usize,
+}
+
+static PROGRESS: Mutex<Progress> = Mutex::new(Progress { reading: false, known: 0, pictures: 0 });
+
+pub fn progress() -> Progress {
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn set_progress(p: Progress) {
+    *PROGRESS.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
+/// Says that nothing is read any more, however the pass ended.
+struct EndOfPass;
+
+impl Drop for EndOfPass {
+    fn drop(&mut self) {
+        set_progress(Progress { reading: false, ..progress() });
+    }
+}
+
 /// Letters as they are compared: small, and Arabic without its vowel signs and with one form of the letters that are often written
 /// (and read) for each other.
 pub fn fold(text: &str) -> String {
@@ -82,6 +111,7 @@ fn with_store<T>(file: &Path, f: impl FnOnce(&mut Store) -> T) -> T {
 pub fn forget(file: &Path) {
     let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
     *store = None;
+    set_progress(Progress::default());
     if let Err(e) = std::fs::remove_file(file)
         && e.kind() != std::io::ErrorKind::NotFound
     {
@@ -89,18 +119,19 @@ pub fn forget(file: &Path) {
     }
 }
 
+/// Whether the text of pictures is searched for this: a pattern, or a "kind:" word, is about names, and one letter is in every picture.
+pub fn searches(query: &str) -> bool {
+    !query.contains(['*', '?', ':']) && fold(query).split(' ').any(|w| w.chars().count() >= 2)
+}
+
 /// The pictures under `root` (every one when it is empty) whose text has all the words of `query`. Not those whose name has the query
 /// already: the search by names gives them.
 pub fn find(file: &Path, root: &Path, query: &str, most: usize) -> Vec<PathBuf> {
-    // (a pattern, or a "kind:" word, is about names)
-    if query.contains(['*', '?', ':']) {
+    if !searches(query) {
         return Vec::new();
     }
     let query_folded = fold(query);
     let words: Vec<&str> = query_folded.split(' ').filter(|w| !w.is_empty()).collect();
-    if words.iter().map(|w| w.chars().count()).max().unwrap_or(0) < 2 {
-        return Vec::new();
-    }
     let by_name = crate::search::Matcher::new(query);
     let hit = |p: &Path, s: &Seen| words.iter().all(|w| s.text.contains(w)) && (root.as_os_str().is_empty() || is_under(p, root)) && !p.file_name().is_some_and(|n| by_name.is_match(&n.to_string_lossy()));
     with_store(file, |s| s.pictures.iter().filter(|(p, s)| hit(p, s)).take(most).map(|(p, _)| p.clone()).collect())
@@ -194,6 +225,9 @@ fn pass_with(file: &Path, folders: &[PathBuf], languages: Vec<String>, stop: &At
         done.gone = before - s.pictures.len();
         there.iter().filter(|(p, size, modified)| s.pictures.get(p).is_none_or(|k| (k.size, k.modified) != (*size, *modified))).collect()
     });
+    let _end = EndOfPass;
+    let read_before = there.len() - unread.len();
+    set_progress(Progress { reading: !unread.is_empty(), known: read_before, pictures: there.len() });
     // the newest first: that is what is looked for
     unread.sort_by_key(|p| std::cmp::Reverse(p.2));
     let write = || {
@@ -230,6 +264,7 @@ fn pass_with(file: &Path, folders: &[PathBuf], languages: Vec<String>, stop: &At
             return done;
         }
         done.read += 1;
+        set_progress(Progress { reading: true, known: read_before + done.read, pictures: there.len() });
         if done.read % SAVE_EVERY == 0 {
             write();
         }
@@ -274,6 +309,7 @@ mod tests {
         let folders = [pics.clone(), pics.join("sub")];
         let run = |languages: Vec<String>| pass_with(&file, &folders, languages, &stop, &|| true, &reads);
         assert_eq!(run(en()), Pass { pictures: 4, read: 4, gone: 0 }, "a folder inside another one counts once");
+        assert_eq!(progress(), Progress { reading: false, known: 4, pictures: 4 });
         assert_eq!(run(en()), Pass { pictures: 4, read: 0, gone: 0 }, "a broken one is not tried again");
         let find = |root: &Path, q: &str| find(&file, root, q, 100);
         assert_eq!(find(&pics, "INVOICE"), [pics.join("a.png")], "invoice.png is found by its name");
@@ -304,6 +340,7 @@ mod tests {
         run(en());
         assert_eq!(count.get(), 0);
         forget(&file);
+        assert_eq!(progress(), Progress::default());
         assert!(!file.exists() && find(&pics, "receipt").is_empty());
         forget(&file);
         let _ = std::fs::remove_dir_all(&dir);
