@@ -1811,6 +1811,12 @@ pub mod fileactions {
 pub mod fileinfo {
     use std::path::Path;
 
+    /// What the file system holds of the file's data: less than its size for a file with holes.
+    pub fn held_bytes(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(path).ok().map(|m| m.blocks() * 512)
+    }
+
     pub const ARCHIVE: u32 = 0x20;
     pub const NOT_INDEXED: u32 = 0x2000;
     pub const COMPRESSED: u32 = 0x800;

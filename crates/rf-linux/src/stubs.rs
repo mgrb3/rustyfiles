@@ -500,6 +500,14 @@ pub mod dnd {
 pub mod dock {
     pub fn foreground_root() -> isize { 0 }
 
+    // (what the computer does when the downloads finish: not offered yet, so asked for it says so)
+    pub mod power {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Action { Sleep, Hibernate, Shutdown }
+        pub fn hibernate_offered() -> bool { false }
+        pub fn perform(_action: Action) -> anyhow::Result<()> { anyhow::bail!("not supported on Linux yet") }
+    }
+
     pub mod island {
         use super::layout::Rect;
         pub fn make_island(_hwnd: isize) -> anyhow::Result<()> { Ok(()) }
